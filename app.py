@@ -5818,8 +5818,9 @@ def _payroll_pdf(doc_title, subtitle):
 
 
 def _pdf_money(v, font_ok=True):
-    s = f"{float(v or 0):,.0f}"
-    return ('₦' if font_ok else 'NGN ') + s
+    n = float(v or 0)
+    s = f"{abs(n):,.0f}"
+    return ('-' if n < 0 and s != '0' else '') + ('₦' if font_ok else 'NGN ') + s
 
 
 def _pdf_table(pdf, F, usable, columns, rows, total_row=None, zebra=True, font_size=8.5):
@@ -6469,6 +6470,303 @@ def admin_payroll_register_pdf():
     resp = make_response(pdf_bytes)
     resp.headers['Content-Type'] = 'application/pdf'
     resp.headers['Content-Disposition'] = f'attachment; filename="BrightWave-Payroll-Register-{year}-{month:02d}.pdf"'
+    return resp
+
+
+# ---- Project capital report PDF (budget, spend over the project's life, paid vs outstanding) ----
+CAPITAL_REPORT_ROLES = ('CEO', 'MANAGER', 'ACCOUNTANT')
+CAPITAL_CATEGORY_ORDER = ['land', 'materials', 'labour', 'equipment', 'transport', 'permits', 'other']
+
+
+def _capital_totals(expenses):
+    """Money position for a list of ProjectExpense rows. Only approved entries count as spend."""
+    t = {'approved': 0.0, 'paid': 0.0, 'pending': 0.0, 'rejected': 0.0,
+         'n_approved': 0, 'n_pending': 0, 'n_rejected': 0}
+    for e in expenses:
+        status = e.approval_status or 'pending'
+        if status not in ('approved', 'pending', 'rejected'):
+            status = 'pending'
+        amount = e.amount or 0
+        t[status] += amount
+        t['n_' + status] += 1
+        if status == 'approved' and e.is_paid:
+            t['paid'] += amount
+    t['unpaid'] = t['approved'] - t['paid']
+    return t
+
+
+def _pdf_section_title(pdf, F, usable, title, need=34):
+    if pdf.get_y() > pdf.h - 20 - need:
+        pdf.add_page()
+    pdf.ln(1.5)
+    pdf.set_font(F, 'B', 10)
+    pdf.set_text_color(*pdf._palette['TEAL'])
+    pdf.cell(usable, 6, title, new_x='LMARGIN', new_y='NEXT')
+    pdf.ln(0.5)
+
+
+def _pdf_progress_bar(pdf, F, usable, label, fraction, caption, over=False):
+    P = pdf._palette
+    pdf.set_font(F, '', 8)
+    pdf.set_text_color(*P['SLATE'])
+    pdf.cell(usable * 0.55, 4.5, label)
+    pdf.set_font(F, 'B', 8)
+    pdf.set_text_color(*P['INK'])
+    pdf.cell(usable * 0.45, 4.5, caption, align='R', new_x='LMARGIN', new_y='NEXT')
+    y = pdf.get_y() + 0.6
+    pdf.set_fill_color(226, 232, 240)
+    pdf.rect(pdf.l_margin, y, usable, 3, style='F')
+    frac = max(0.0, min(1.0, fraction))
+    if frac > 0:
+        pdf.set_fill_color(*((185, 28, 28) if over else P['TEAL']))
+        pdf.rect(pdf.l_margin, y, usable * frac, 3, style='F')
+    pdf.set_y(y + 5.5)
+
+
+def _capital_project_block(pdf, F, usable, prop, expenses, updates, money, T):
+    """One project's full capital picture: position, milestones, categories, monthly spend, ledgers."""
+    P = pdf._palette
+    t = _capital_totals(expenses)
+    budget = prop.capital_budget
+    dated = sorted(e.expense_date for e in expenses if e.expense_date and (e.approval_status or 'pending') != 'rejected')
+    period = (dated[0].strftime('%b %Y') + ' to ' + dated[-1].strftime('%b %Y')) if dated else 'No spend yet'
+
+    # Construction progress: same rule as the dashboard (most recent update wins)
+    def _upd_key(u):
+        stamp = max(u.happened_on or date_type.min, u.created_at.date() if u.created_at else date_type.min)
+        return (stamp, u.progress_percentage or 0)
+    latest_upd = max(updates, key=_upd_key) if updates else None
+    progress = (latest_upd.progress_percentage or 0) if latest_upd else None
+
+    pdf.set_font(F, 'B', 12)
+    pdf.set_text_color(*P['INK'])
+    pdf.cell(usable, 6.5, T(prop.title), new_x='LMARGIN', new_y='NEXT')
+    pdf.set_font(F, '', 8.5)
+    pdf.set_text_color(*P['SLATE'])
+    bits = [T(prop.location or '')]
+    if prop.construction_status:
+        bits.append('Stage: ' + prop.construction_status.replace('-', ' ').title())
+    if prop.completion_date:
+        bits.append('Target completion: ' + prop.completion_date.strftime('%d %b %Y'))
+    pdf.cell(usable, 5, '  |  '.join(b for b in bits if b), new_x='LMARGIN', new_y='NEXT')
+    pdf.ln(2.5)
+
+    if budget is not None:
+        remaining = budget - t['approved']
+        remaining_pair = ('Over budget by', money(-remaining)) if remaining < 0 else ('Budget remaining', money(remaining))
+        used_pair = ('Budget used', f"{(t['approved'] / budget * 100):.1f}%" if budget > 0 else '-')
+    else:
+        remaining_pair = ('Budget remaining', 'Budget not set')
+        used_pair = ('Budget used', '-')
+    _pdf_kv_block(pdf, F, usable, [
+        ('Capital budget', money(budget) if budget is not None else 'Not set'),
+        ('Approved spend', money(t['approved'])),
+        ('Paid out', money(t['paid'])),
+        ('Approved, not yet paid', money(t['unpaid'])),
+        remaining_pair,
+        used_pair,
+        ('Awaiting approval', money(t['pending'])),
+        ('Spend period', period),
+    ], cols=4)
+    pdf.ln(1)
+
+    if budget:
+        frac = t['approved'] / budget
+        _pdf_progress_bar(pdf, F, usable, 'Budget used (approved spend against capital budget)', frac,
+                          f"{money(t['approved'])} of {money(budget)}", over=frac > 1)
+    if t['approved'] > 0:
+        _pdf_progress_bar(pdf, F, usable, 'Approved spend already paid out', t['paid'] / t['approved'],
+                          f"{money(t['paid'])} paid, {money(t['unpaid'])} still to pay")
+    if progress is not None:
+        _pdf_progress_bar(pdf, F, usable, 'Construction progress', progress / 100.0,
+                          f"{progress}% complete ({T(latest_upd.title)})")
+    if t['pending'] > 0 and budget is not None:
+        after = budget - t['approved'] - t['pending']
+        pdf.set_font(F, '', 8)
+        pdf.set_text_color(*P['SLATE'])
+        pdf.multi_cell(usable, 4.3, f"{t['n_pending']} entr{'y is' if t['n_pending'] == 1 else 'ies are'} awaiting approval ({money(t['pending'])}). "
+                       + (f"If all are approved, {money(after)} of the budget will remain." if after >= 0
+                          else f"If all are approved, the project will be {money(-after)} over budget."),
+                       new_x='LMARGIN', new_y='NEXT')
+        pdf.ln(1)
+
+    # Milestones
+    if updates:
+        _pdf_section_title(pdf, F, usable, 'Project milestones')
+        rows = []
+        for u in sorted(updates, key=lambda u: (u.progress_percentage or 0, u.happened_on or date_type.max)):
+            pct = u.progress_percentage or 0
+            if u is latest_upd:
+                state = 'Current stage'
+            elif pct <= (progress or 0):
+                state = 'Completed'
+            else:
+                state = 'Still to come'
+            rows.append([T(u.title), f'{pct}%', u.happened_on.strftime('%d %b %Y') if u.happened_on else '-', state, T(u.notes or '-')])
+        _pdf_table(pdf, F, usable,
+                   [('Milestone', 0.24, 'L'), ('Progress', 0.1, 'R'), ('Date', 0.14, 'L'), ('Status', 0.15, 'L'), ('Notes', 0.37, 'L')],
+                   rows, font_size=8)
+
+    live = [e for e in expenses if (e.approval_status or 'pending') != 'rejected']
+    if live:
+        # Spend by category
+        _pdf_section_title(pdf, F, usable, 'Spend by category')
+        cats = {}
+        for e in live:
+            c = cats.setdefault((e.category or 'other').lower(), {'n': 0, 'approved': 0.0, 'paid': 0.0, 'pending': 0.0})
+            c['n'] += 1
+            if e.approval_status == 'approved':
+                c['approved'] += e.amount or 0
+                if e.is_paid:
+                    c['paid'] += e.amount or 0
+            else:
+                c['pending'] += e.amount or 0
+        order = [c for c in CAPITAL_CATEGORY_ORDER if c in cats] + sorted(c for c in cats if c not in CAPITAL_CATEGORY_ORDER)
+        rows = [[c.title(), str(cats[c]['n']), money(cats[c]['approved']), money(cats[c]['paid']),
+                 money(cats[c]['approved'] - cats[c]['paid']), money(cats[c]['pending']),
+                 (f"{cats[c]['approved'] / t['approved'] * 100:.1f}%" if t['approved'] > 0 else '-')] for c in order]
+        _pdf_table(pdf, F, usable,
+                   [('Category', 0.16, 'L'), ('Entries', 0.09, 'R'), ('Approved', 0.17, 'R'), ('Paid out', 0.16, 'R'),
+                    ('Not yet paid', 0.16, 'R'), ('Awaiting', 0.16, 'R'), ('Share', 0.1, 'R')],
+                   rows, font_size=8,
+                   total_row=['TOTAL', str(len(live)), money(t['approved']), money(t['paid']), money(t['unpaid']), money(t['pending']),
+                              '100%' if t['approved'] > 0 else '-'])
+
+        # Spend month by month (approved only), with running total against budget
+        months = {}
+        for e in live:
+            if e.approval_status == 'approved' and e.expense_date:
+                m = months.setdefault((e.expense_date.year, e.expense_date.month), [0, 0.0])
+                m[0] += 1
+                m[1] += e.amount or 0
+        if months:
+            _pdf_section_title(pdf, F, usable, 'Approved spend month by month')
+            rows, running = [], 0.0
+            for (y, m) in sorted(months):
+                n, amt = months[(y, m)]
+                running += amt
+                rows.append([f'{MONTH_FULL[m - 1]} {y}', str(n), money(amt), money(running),
+                             (f'{running / budget * 100:.1f}%' if budget else '-'),
+                             (money(budget - running) if budget is not None else '-')])
+            _pdf_table(pdf, F, usable,
+                       [('Month', 0.22, 'L'), ('Entries', 0.1, 'R'), ('Spent in month', 0.18, 'R'), ('Running total', 0.18, 'R'),
+                        ('Of budget', 0.12, 'R'), ('Budget left', 0.2, 'R')],
+                       rows, font_size=8)
+
+    def _item(e):
+        name = e.item_name or '-'
+        if e.quantity and e.unit_cost:
+            name += f' ({e.quantity:g} x {money(e.unit_cost)})'
+        return T(name)
+
+    by_date = lambda e: (e.expense_date or date_type.min, e.id)
+    approved = sorted((e for e in expenses if e.approval_status == 'approved'), key=by_date)
+    pending = sorted((e for e in expenses if (e.approval_status or 'pending') not in ('approved', 'rejected')), key=by_date)
+    rejected = sorted((e for e in expenses if e.approval_status == 'rejected'), key=by_date)
+    d = lambda e: e.expense_date.strftime('%d %b %Y') if e.expense_date else '-'
+
+    _pdf_section_title(pdf, F, usable, f'Approved expenses ({len(approved)})')
+    _pdf_table(pdf, F, usable,
+               [('Date', 0.13, 'L'), ('Item', 0.3, 'L'), ('Category', 0.12, 'L'), ('Paid to', 0.19, 'L'), ('Amount', 0.15, 'R'), ('Payment', 0.11, 'L')],
+               [[d(e), _item(e), (e.category or 'other').title(), T(e.payee_name or '-'), money(e.amount), 'Paid' if e.is_paid else 'Not paid'] for e in approved]
+               or [['No approved expenses yet', '', '', '', '', '']],
+               font_size=8, total_row=['TOTAL', '', '', '', money(t['approved']), ''] if approved else None)
+    if pending:
+        _pdf_section_title(pdf, F, usable, f'Awaiting approval ({len(pending)})')
+        _pdf_table(pdf, F, usable,
+                   [('Date', 0.13, 'L'), ('Item', 0.3, 'L'), ('Category', 0.12, 'L'), ('Paid to', 0.19, 'L'), ('Amount', 0.15, 'R'), ('Payment', 0.11, 'L')],
+                   [[d(e), _item(e), (e.category or 'other').title(), T(e.payee_name or '-'), money(e.amount), 'Paid' if e.is_paid else 'Not paid'] for e in pending],
+                   font_size=8, total_row=['TOTAL', '', '', '', money(t['pending']), ''])
+    if rejected:
+        _pdf_section_title(pdf, F, usable, f'Rejected, not counted as spend ({len(rejected)})')
+        _pdf_table(pdf, F, usable,
+                   [('Date', 0.13, 'L'), ('Item', 0.3, 'L'), ('Category', 0.12, 'L'), ('Amount', 0.15, 'R'), ('Reason', 0.3, 'L')],
+                   [[d(e), _item(e), (e.category or 'other').title(), money(e.amount), T(e.approval_note or '-')] for e in rejected],
+                   font_size=8, total_row=['TOTAL', '', '', money(t['rejected']), ''])
+    return t
+
+
+@app.route('/admin/capital/report')
+@login_required
+def admin_capital_report_pdf():
+    """Capital report for one project (property_id) or every project with a budget or spend."""
+    admin = get_current_admin()
+    if not admin or not admin_has_any_role(admin, *CAPITAL_REPORT_ROLES):
+        return jsonify({"success": False, "message": "Access restricted to CEO, Manager, or Accountant"}), 403
+    property_id = request.args.get('property_id', type=int)
+    if property_id:
+        prop = Property.query.get(property_id)
+        if not prop:
+            return make_response('Project not found', 404)
+        props = [prop]
+    else:
+        spend_ids = {r[0] for r in db.session.query(ProjectExpense.property_id).distinct()}
+        props = [p for p in Property.query.order_by(Property.title.asc()).all()
+                 if p.id in spend_ids or p.capital_budget is not None]
+    try:
+        today = _today_wat()
+        single = len(props) == 1 and bool(property_id)
+        ref = f"BW-CR-{(f'{props[0].id:03d}' if single else 'ALL')}-{today.strftime('%Y%m%d')}"
+        pdf, F, usable = _payroll_pdf('Project Capital Report', f"As at {today.strftime('%d %B %Y')}  |  Ref: {ref}")
+        money = lambda v: _pdf_money(v, F == 'Deja')
+        T = (lambda s: str(s)) if F == 'Deja' else (lambda s: str(s).encode('latin-1', 'replace').decode('latin-1'))
+        pdf.ln(2)
+        data = {p.id: (ProjectExpense.query.filter_by(property_id=p.id).all(),
+                       ConstructionUpdate.query.filter_by(property_id=p.id).all()) for p in props}
+        if not props:
+            pdf.set_font(F, '', 10)
+            pdf.set_text_color(*pdf._palette['SLATE'])
+            pdf.cell(usable, 8, 'No project has a capital budget or recorded spend yet.', align='C', new_x='LMARGIN', new_y='NEXT')
+        elif single:
+            _capital_project_block(pdf, F, usable, props[0], data[props[0].id][0], data[props[0].id][1], money, T)
+        else:
+            # Portfolio summary first, then one section per project
+            totals = {p.id: _capital_totals(data[p.id][0]) for p in props}
+            g = {k: sum(totals[p.id][k] for p in props) for k in ('approved', 'paid', 'unpaid', 'pending')}
+            g_budget = sum(p.capital_budget or 0 for p in props)
+            _pdf_kv_block(pdf, F, usable, [
+                ('Projects', str(len(props))),
+                ('Total capital budget', money(g_budget)),
+                ('Approved spend', money(g['approved'])),
+                ('Budget remaining', money(g_budget - g['approved'])),
+                ('Paid out', money(g['paid'])),
+                ('Approved, not yet paid', money(g['unpaid'])),
+                ('Awaiting approval', money(g['pending'])),
+            ], cols=4)
+            _pdf_section_title(pdf, F, usable, 'All projects at a glance')
+            rows = [[T(p.title), money(p.capital_budget) if p.capital_budget is not None else 'Not set',
+                     money(totals[p.id]['approved']), money(totals[p.id]['paid']), money(totals[p.id]['unpaid']),
+                     money(totals[p.id]['pending']),
+                     money(p.capital_budget - totals[p.id]['approved']) if p.capital_budget is not None else '-'] for p in props]
+            _pdf_table(pdf, F, usable,
+                       [('Project', 0.22, 'L'), ('Budget', 0.13, 'R'), ('Approved', 0.13, 'R'), ('Paid out', 0.13, 'R'),
+                        ('Not yet paid', 0.13, 'R'), ('Awaiting', 0.13, 'R'), ('Budget left', 0.13, 'R')],
+                       rows, font_size=7.5,
+                       total_row=['TOTAL', money(g_budget), money(g['approved']), money(g['paid']), money(g['unpaid']),
+                                  money(g['pending']), money(g_budget - g['approved'])])
+            for p in props:
+                pdf.add_page()
+                _capital_project_block(pdf, F, usable, p, data[p.id][0], data[p.id][1], money, T)
+        if props:
+            if pdf.get_y() > pdf.h - 60:
+                pdf.add_page()
+            pdf.ln(1)
+            pdf.set_font(F, '', 8)
+            pdf.set_text_color(*pdf._palette['SLATE'])
+            pdf.multi_cell(usable, 4.5, 'This report is produced from the BrightWave Habitat Enterprise capital expense records. '
+                           'Only approved expenses count as spend. Budget remaining is the capital budget less approved spend. '
+                           'Entries awaiting approval and rejected entries are listed separately and are not included in spend. '
+                           f'Prepared by {T(_actor_name(admin))} on {today.strftime("%d %B %Y")}.', new_x='LMARGIN', new_y='NEXT')
+            _pdf_signatures(pdf, F, usable, 'Prepared by (name, signature, date)', 'Approved by CEO (signature, date)')
+        pdf_bytes = bytes(pdf.output())
+    except Exception:
+        app.logger.exception('Capital report PDF failed')
+        return make_response('PDF generation failed. Check server logs.', 500)
+    safe = (re.sub(r'[^A-Za-z0-9]+', '-', props[0].title).strip('-') or 'Project') if single else 'All-Projects'
+    resp = make_response(pdf_bytes)
+    resp.headers['Content-Type'] = 'application/pdf'
+    disposition = 'inline' if request.args.get('inline') else 'attachment'
+    resp.headers['Content-Disposition'] = f'{disposition}; filename="BrightWave-Capital-Report-{safe}-{today.strftime("%Y%m%d")}.pdf"'
     return resp
 
 
@@ -8158,6 +8456,11 @@ PAYROLL_PANEL_JS = """
                 if (el) el.innerHTML = oldHtml;
             }
         }
+        // Capital report PDF for the project chosen in the given <select> (empty value = all projects).
+        function downloadCapitalReport(selectId, el) {
+            const pid = document.getElementById(selectId)?.value || '';
+            prDownloadPdf('/admin/capital/report' + (pid ? '?property_id=' + encodeURIComponent(pid) : ''), el);
+        }
         // ---- Signature pad (finger or mouse, black ink on white) ----
         function prMakeSigPad(canvasId) {
             const c = document.getElementById(canvasId);
@@ -9315,6 +9618,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
                         <span class="text-xs text-gray-400">Capital Budget: <span id="capBudgetTotal" class="text-white font-semibold">—</span></span>
                         <button type="button" onclick="toggleBudgetEdit()" class="text-xs text-amber-400 hover:text-amber-300 border border-amber-700/50 rounded px-2.5 py-1 transition-colors">Set / Edit Budget</button>
                     </div>
+                    <div class="sm:ml-auto flex items-center gap-2 flex-wrap"><button type="button" onclick="downloadCapitalReport('ceoCapitalProperty', this)" class="bg-teal-700 hover:bg-teal-600 text-white text-sm font-medium py-2 px-4 rounded-lg inline-flex items-center justify-center gap-2" title="Budget, spend, paid and remaining for this project as a PDF"><i class="fas fa-file-pdf text-xs"></i> Download PDF Report</button><button type="button" onclick="downloadCapitalReport('', this)" class="border border-teal-600 text-teal-300 hover:bg-teal-900/40 text-sm font-medium py-2 px-4 rounded-lg inline-flex items-center justify-center gap-2" title="One PDF covering every project: summary first, then each project"><i class="fas fa-layer-group text-xs"></i> All Projects PDF</button></div>
                 </div>
                 <div id="budgetEditRow" class="hidden flex-col sm:flex-row items-start sm:items-center gap-3 flex-wrap">
                     <label class="text-xs text-gray-400 flex-shrink-0">New Capital Budget (₦):</label>
@@ -14086,6 +14390,7 @@ ROLE_DASHBOARD_TEMPLATE = """
                 <div class="bg-gray-800 rounded-xl p-4 mb-4 flex flex-col sm:flex-row sm:items-center gap-3">
                     <label class="text-sm text-gray-400 flex-shrink-0">Project:</label>
                     <select id="mgrCapitalProperty" class="px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm w-full sm:w-auto sm:min-w-[220px]"></select>
+                    <div class="sm:ml-auto flex items-center gap-2 flex-wrap"><button type="button" onclick="downloadCapitalReport('mgrCapitalProperty', this)" class="bg-teal-700 hover:bg-teal-600 text-white text-sm font-medium py-2 px-4 rounded-lg inline-flex items-center justify-center gap-2" title="Budget, spend, paid and remaining for this project as a PDF"><i class="fas fa-file-pdf text-xs"></i> Download PDF Report</button><button type="button" onclick="downloadCapitalReport('', this)" class="border border-teal-600 text-teal-300 hover:bg-teal-900/40 text-sm font-medium py-2 px-4 rounded-lg inline-flex items-center justify-center gap-2" title="One PDF covering every project: summary first, then each project"><i class="fas fa-layer-group text-xs"></i> All Projects PDF</button></div>
                 </div>
                 <div class="grid grid-cols-1 xl:grid-cols-[0.95fr_1.05fr] gap-4">
                     <div class="bg-gray-800 rounded-xl p-5">
@@ -14304,6 +14609,7 @@ ROLE_DASHBOARD_TEMPLATE = """
                     <select id="accExpenseStatusFilter" onchange="accFilterExpenses()" class="px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-xs"><option value="">All statuses</option><option value="pending">Pending</option><option value="approved">Approved</option><option value="rejected">Rejected</option></select>
                     <select id="accExpenseCategoryFilter" onchange="accFilterExpenses()" class="px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-xs"><option value="">All categories</option><option value="materials">Materials</option><option value="labour">Labour</option><option value="transport">Transport</option><option value="equipment">Equipment</option><option value="permits">Permits</option><option value="land">Land</option><option value="other">Other</option></select>
                     <label class="inline-flex items-center gap-2 text-xs text-gray-400 px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg"><input type="checkbox" id="accExpenseReceiptOnly" onchange="accFilterExpenses()" class="rounded border-gray-500 bg-gray-800">Receipts only</label>
+                    <button type="button" onclick="downloadCapitalReport('accExpensePropertyFilter', this)" class="bg-teal-700 hover:bg-teal-600 text-white text-xs font-medium py-2 px-3 rounded-lg inline-flex items-center gap-2" title="Capital report PDF for the selected project, or all projects"><i class="fas fa-file-pdf"></i> PDF Report</button>
                 </div>
                 <div id="accExpenseList" class="space-y-3"></div>
             </div>

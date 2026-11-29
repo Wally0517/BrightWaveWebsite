@@ -633,3 +633,41 @@ def test_phase1_email_draft_no_page_url(client):
     r = client.get('/hostels/phase1')
     body_array = _email_body_array(r.data.decode(), 'hostelContactForm')
     assert 'window.location.href' not in body_array
+
+
+def test_capital_report_pdf_per_project_and_all_projects(client):
+    from app import Property
+    with flask_app.app_context():
+        create_admin('cap_ceo', role='CEO')
+        create_admin('cap_pa', role='PA')
+        prop = Property(title='Cap Report Phase 1', description='d', property_type='hostel',
+                        location='Malete', capital_budget=1000000)
+        db.session.add(prop)
+        db.session.commit()
+        pid = prop.id
+        db.session.add_all([
+            ProjectExpense(property_id=pid, expense_date=date(2026, 1, 5), category='materials', item_name='Cement',
+                           amount=400000, approval_status='approved', is_paid=True),
+            ProjectExpense(property_id=pid, expense_date=date(2026, 2, 5), category='labour', item_name='Labour',
+                           amount=700000, approval_status='approved', is_paid=False),
+            ProjectExpense(property_id=pid, expense_date=date(2026, 3, 5), category='other', item_name='Misc',
+                           amount=50000, approval_status='pending'),
+            ProjectExpense(property_id=pid, expense_date=date(2026, 3, 6), category='other', item_name='Dup',
+                           amount=90000, approval_status='rejected'),
+        ])
+        db.session.commit()
+        totals = app_module._capital_totals(ProjectExpense.query.filter_by(property_id=pid).all())
+        assert (totals['approved'], totals['paid'], totals['unpaid'], totals['pending'], totals['rejected']) == \
+            (1100000, 400000, 700000, 50000, 90000)
+
+    assert login(client, 'cap_pa').status_code == 200
+    assert client.get('/admin/capital/report').status_code == 403
+    with client.session_transaction() as sess:
+        sess.clear()
+    assert login(client, 'cap_ceo').status_code == 200
+    r = client.get(f'/admin/capital/report?property_id={pid}')
+    assert r.status_code == 200 and r.data.startswith(b'%PDF')
+    assert 'Capital-Report-Cap-Report-Phase-1' in r.headers['Content-Disposition']
+    r = client.get('/admin/capital/report')
+    assert r.status_code == 200 and r.data.startswith(b'%PDF') and 'All-Projects' in r.headers['Content-Disposition']
+    assert client.get('/admin/capital/report?property_id=999999').status_code == 404
