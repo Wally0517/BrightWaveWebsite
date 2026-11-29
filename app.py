@@ -6595,6 +6595,15 @@ def _capital_project_block(pdf, F, usable, prop, expenses, updates, money, T):
     if progress is not None:
         _pdf_progress_bar(pdf, F, usable, 'Construction progress', progress / 100.0,
                           f"{progress}% complete ({T(latest_upd.title)})")
+        # What the last few percent consist of, in the site team's own words
+        latest_note = (latest_upd.notes or '').strip()
+        if latest_note and progress < 100:
+            when = latest_upd.happened_on or (latest_upd.created_at.date() if latest_upd.created_at else None)
+            pdf.set_font(F, '', 8)
+            pdf.set_text_color(*P['SLATE'])
+            pdf.multi_cell(usable, 4.3, T(f"Latest site note{' (' + when.strftime('%d %b %Y') + ')' if when else ''}: {latest_note}"),
+                           new_x='LMARGIN', new_y='NEXT')
+            pdf.ln(1)
     if t['pending'] > 0 and budget is not None:
         after = budget - t['approved'] - t['pending']
         pdf.set_font(F, '', 8)
@@ -7460,6 +7469,238 @@ def admin_resident_terms_pdf():
 
 # ========== ADMIN TEMPLATES ==========
 
+# ==================== PORTAL UI KIT ====================
+# Shared by every portal page (login, CEO dashboard, role dashboards).
+# Brand fonts and colours, toast messages (window.alert is routed to them),
+# styled confirm / prompt dialogs (bwConfirm, bwPrompt) and a search box that
+# attaches itself to any long table. Raw string: no Jinja braces inside.
+PORTAL_UI_KIT = r"""
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <script>
+        tailwind.config = { theme: { extend: {
+            fontFamily: { sans: ['Manrope', 'system-ui', '-apple-system', 'Segoe UI', 'sans-serif'] },
+            colors: { gray: { 50: '#f6f8fb', 100: '#e9eef5', 200: '#d5dde9', 300: '#b4c0d2', 400: '#8f9db3',
+                              500: '#667590', 600: '#2b3a57', 700: '#1b2840', 800: '#111b2f', 900: '#0b1220', 950: '#070c16' } }
+        } } };
+    </script>
+    <style>
+        :root { --bw-navy: #0b1220; --bw-panel: #111b2f; --bw-line: rgba(204,183,147,0.22); --bw-gold: #d9bc82; --bw-gold-strong: #f2d47a; --bw-sea: #7fd6ce; }
+        body { font-family: 'Manrope', system-ui, -apple-system, 'Segoe UI', sans-serif; -webkit-font-smoothing: antialiased; }
+        h1, h2, .bw-display { font-family: 'Fraunces', Georgia, serif; letter-spacing: -0.01em; }
+        input:focus, select:focus, textarea:focus { outline: none; border-color: var(--bw-gold) !important; box-shadow: 0 0 0 3px rgba(217,188,130,0.18); }
+        button { transition: background-color .15s ease, color .15s ease, transform .05s ease; }
+        button:active { transform: translateY(1px); }
+        table thead th { font-size: 0.72rem; letter-spacing: 0.06em; text-transform: uppercase; }
+        table tbody tr { transition: background-color .12s ease; }
+        table tbody tr:hover { background: rgba(148,163,184,0.06); }
+        .ceo-nav-btn.active { background: rgba(217,188,130,0.14) !important; color: var(--bw-gold-strong) !important; box-shadow: inset 3px 0 0 var(--bw-gold); }
+        * { scrollbar-width: thin; scrollbar-color: #2b3a57 transparent; }
+
+        #bwToastHost { position: fixed; z-index: 2147483001; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 10px; width: min(380px, calc(100vw - 32px)); pointer-events: none; }
+        .bw-toast { pointer-events: auto; display: flex; align-items: flex-start; gap: 12px; padding: 13px 14px; border-radius: 14px; background: #131f36; color: #e9eef5;
+                    border: 1px solid var(--bw-line); border-left: 4px solid var(--bw-sea); box-shadow: 0 18px 44px rgba(3,8,18,0.5);
+                    font-size: 0.9rem; line-height: 1.45; white-space: pre-line; opacity: 0; transform: translateY(8px); transition: opacity .18s ease, transform .18s ease; }
+        .bw-toast.show { opacity: 1; transform: none; }
+        .bw-toast.error { border-left-color: #f87171; }
+        .bw-toast.warn { border-left-color: var(--bw-gold-strong); }
+        .bw-toast .bw-toast-ico { flex: none; width: 22px; text-align: center; margin-top: 1px; color: var(--bw-sea); }
+        .bw-toast.error .bw-toast-ico { color: #f87171; }
+        .bw-toast.warn .bw-toast-ico { color: var(--bw-gold-strong); }
+        .bw-toast .bw-toast-msg { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+        .bw-toast .bw-toast-x { flex: none; background: none; border: 0; color: #8f9db3; font-size: 1.1rem; line-height: 1; cursor: pointer; padding: 2px 4px; }
+        .bw-toast .bw-toast-x:hover { color: #fff; }
+
+        .bw-dialog-back { position: fixed; inset: 0; z-index: 2147483000; background: rgba(4,8,16,0.68); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 16px; }
+        .bw-dialog { width: min(440px, 100%); background: #131f36; color: #e9eef5; border: 1px solid var(--bw-line); border-radius: 18px; padding: 22px; box-shadow: 0 30px 80px rgba(3,8,18,0.6); }
+        .bw-dialog h3 { font-family: 'Fraunces', Georgia, serif; font-size: 1.25rem; font-weight: 600; margin: 0 0 8px; }
+        .bw-dialog p { margin: 0; color: #b4c0d2; font-size: 0.95rem; line-height: 1.55; white-space: pre-line; overflow-wrap: anywhere; }
+        .bw-dialog input { width: 100%; margin-top: 14px; padding: 10px 12px; border-radius: 10px; background: #0b1220; border: 1px solid #2b3a57; color: #fff; font-size: 0.95rem; }
+        .bw-dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+        .bw-btn { padding: 10px 18px; border-radius: 10px; font-weight: 700; font-size: 0.9rem; border: 1px solid transparent; cursor: pointer; }
+        .bw-btn-ghost { background: transparent; border-color: #2b3a57; color: #d5dde9; }
+        .bw-btn-ghost:hover { background: #1b2840; }
+        .bw-btn-go { background: linear-gradient(135deg, #f2d47a, #ffe99a); color: #0b1220; }
+        .bw-btn-danger { background: #dc2626; color: #fff; }
+        .bw-btn-danger:hover { background: #b91c1c; }
+        @media (max-width: 480px) { .bw-dialog-actions { flex-direction: column-reverse; } .bw-btn { width: 100%; padding: 12px 18px; } #bwToastHost { right: 16px; left: 16px; width: auto; bottom: 84px; } }
+
+        .shepherd-element { background: #131f36 !important; border: 1px solid var(--bw-line); border-radius: 16px !important; box-shadow: 0 30px 80px rgba(3,8,18,0.6) !important; }
+        .shepherd-has-title .shepherd-content .shepherd-header { background: #0b1220 !important; border-radius: 16px 16px 0 0 !important; }
+        .shepherd-title { color: #fff !important; font-family: 'Fraunces', Georgia, serif; }
+        .shepherd-text { color: #b4c0d2 !important; }
+        .shepherd-button { background: linear-gradient(135deg, #f2d47a, #ffe99a) !important; color: #0b1220 !important; border-radius: 10px !important; font-weight: 700; }
+        .shepherd-button.shepherd-button-secondary { background: transparent !important; border: 1px solid #2b3a57 !important; color: #d5dde9 !important; }
+        .shepherd-cancel-icon { color: #8f9db3 !important; }
+        .shepherd-arrow:before { background: #131f36 !important; }
+
+        .bw-table-tools { display: flex; align-items: center; gap: 10px; margin: 0 0 10px; flex-wrap: wrap; }
+        .bw-table-tools .bw-search { position: relative; flex: 1 1 220px; max-width: 340px; }
+        .bw-table-tools .bw-search i { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); color: #667590; font-size: 0.8rem; pointer-events: none; }
+        .bw-table-tools input { width: 100%; padding: 8px 12px 8px 32px; border-radius: 10px; background: #0b1220; border: 1px solid #2b3a57; color: #e9eef5; font-size: 0.85rem; }
+        .bw-table-tools .bw-count { font-size: 0.75rem; color: #8f9db3; }
+    </style>
+    <script>
+    (function () {
+        function host() {
+            var h = document.getElementById('bwToastHost');
+            if (!h) { h = document.createElement('div'); h.id = 'bwToastHost'; h.setAttribute('aria-live', 'polite'); document.body.appendChild(h); }
+            return h;
+        }
+        function kindOf(msg) {
+            var m = String(msg == null ? '' : msg).toLowerCase();
+            if (/(fail|error|could not|couldn.t|cannot|can.t|unable|invalid|denied|not allowed|went wrong|not found|expired)/.test(m)) return 'error';
+            if (/(please|required|enter |select |must |choose |missing|at least|first)/.test(m)) return 'warn';
+            return 'success';
+        }
+        var ICONS = { success: 'fa-circle-check', error: 'fa-circle-exclamation', warn: 'fa-triangle-exclamation' };
+        window.bwToast = function (msg, type, ms) {
+            if (!document.body) { document.addEventListener('DOMContentLoaded', function () { window.bwToast(msg, type, ms); }); return; }
+            type = type || kindOf(msg);
+            var el = document.createElement('div');
+            el.className = 'bw-toast ' + type;
+            el.setAttribute('role', type === 'error' ? 'alert' : 'status');
+            el.dataset.type = type;
+            var ico = document.createElement('i'); ico.className = 'fas ' + (ICONS[type] || ICONS.success) + ' bw-toast-ico';
+            var txt = document.createElement('div'); txt.className = 'bw-toast-msg'; txt.textContent = String(msg == null ? '' : msg);
+            var x = document.createElement('button'); x.className = 'bw-toast-x'; x.type = 'button'; x.setAttribute('aria-label', 'Dismiss'); x.textContent = String.fromCharCode(215);
+            el.appendChild(ico); el.appendChild(txt); el.appendChild(x);
+            function close() { el.classList.remove('show'); setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 200); }
+            x.onclick = close;
+            var h = host();
+            while (h.children.length >= 4) h.removeChild(h.firstChild);
+            h.appendChild(el);
+            requestAnimationFrame(function () { el.classList.add('show'); });
+            setTimeout(close, ms || (type === 'error' ? 9000 : type === 'warn' ? 6500 : 4500));
+            return el;
+        };
+        window.bwNativeAlert = window.alert;
+        window.alert = function (msg) { window.bwToast(msg); };
+
+        // A message shown just before a page reload is carried over to the next page.
+        window.addEventListener('pagehide', function () {
+            try {
+                var items = [].map.call(document.querySelectorAll('#bwToastHost .bw-toast.show'), function (t) {
+                    return { m: t.querySelector('.bw-toast-msg').textContent, t: t.dataset.type };
+                });
+                if (items.length) sessionStorage.setItem('bwToasts', JSON.stringify({ at: Date.now(), items: items }));
+            } catch (e) {}
+        });
+        document.addEventListener('DOMContentLoaded', function () {
+            try {
+                var raw = sessionStorage.getItem('bwToasts');
+                if (!raw) return;
+                sessionStorage.removeItem('bwToasts');
+                var saved = JSON.parse(raw);
+                if (saved && Date.now() - saved.at < 5000) (saved.items || []).forEach(function (i) { window.bwToast(i.m, i.t); });
+            } catch (e) {}
+        });
+
+        function dialog(opts) {
+            return new Promise(function (resolve) {
+                var back = document.createElement('div'); back.className = 'bw-dialog-back';
+                var box = document.createElement('div'); box.className = 'bw-dialog';
+                box.setAttribute('role', 'dialog'); box.setAttribute('aria-modal', 'true');
+                var h = document.createElement('h3'); h.textContent = opts.title;
+                var p = document.createElement('p'); p.textContent = opts.message;
+                box.appendChild(h); box.appendChild(p);
+                var input = null;
+                if (opts.input) {
+                    input = document.createElement('input'); input.type = 'text';
+                    input.value = opts.value == null ? '' : String(opts.value);
+                    box.appendChild(input);
+                }
+                var row = document.createElement('div'); row.className = 'bw-dialog-actions';
+                var no = document.createElement('button'); no.type = 'button'; no.className = 'bw-btn bw-btn-ghost'; no.textContent = 'Cancel';
+                var yes = document.createElement('button'); yes.type = 'button';
+                yes.className = 'bw-btn ' + (opts.danger ? 'bw-btn-danger' : 'bw-btn-go'); yes.textContent = opts.okLabel;
+                row.appendChild(no); row.appendChild(yes); box.appendChild(row); back.appendChild(box);
+                var prev = document.activeElement;
+                function done(val) {
+                    document.removeEventListener('keydown', onKey, true);
+                    if (back.parentNode) back.parentNode.removeChild(back);
+                    try { if (prev && prev.focus) prev.focus(); } catch (e) {}
+                    resolve(val);
+                }
+                function ok() { done(opts.input ? input.value : true); }
+                function cancel() { done(opts.input ? null : false); }
+                function onKey(e) {
+                    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancel(); }
+                    else if (e.key === 'Enter' && (opts.input || document.activeElement === yes)) { e.preventDefault(); e.stopPropagation(); ok(); }
+                }
+                no.onclick = cancel; yes.onclick = ok;
+                back.addEventListener('mousedown', function (e) { if (e.target === back) cancel(); });
+                document.addEventListener('keydown', onKey, true);
+                document.body.appendChild(back);
+                if (input) { input.focus(); input.select(); } else if (opts.danger) { no.focus(); } else { yes.focus(); }
+            });
+        }
+        var VERBS = ['Delete', 'Remove', 'Void', 'Deactivate', 'Approve', 'Mark', 'Record'];
+        window.bwConfirm = function (message, opts) {
+            opts = opts || {};
+            var text = String(message == null ? '' : message);
+            var low = text.toLowerCase();
+            var danger = opts.danger != null ? opts.danger : /(delete|remove|void |deactivate|permanent|cannot be undone)/.test(low);
+            var label = opts.okLabel;
+            if (!label) {
+                for (var i = 0; i < VERBS.length; i++) { if (low.indexOf(VERBS[i].toLowerCase()) !== -1) { label = VERBS[i]; break; } }
+                if (label === 'Mark' || label === 'Record') label = 'Yes, ' + label.toLowerCase() + ' it';
+            }
+            return dialog({ title: opts.title || (danger ? 'Please confirm' : 'Confirm'), message: text, danger: danger, okLabel: label || 'Confirm' });
+        };
+        window.bwPrompt = function (message, value, opts) {
+            opts = opts || {};
+            return dialog({ title: opts.title || 'Enter a value', message: String(message == null ? '' : message), input: true, value: value, danger: false, okLabel: opts.okLabel || 'Save' });
+        };
+
+        // Search box for any table (or list marked data-bw-search) with 8 or more rows. Re-applies after re-renders.
+        var MIN_ROWS = 8;
+        function dataRows(table) {
+            if (table.tagName !== 'TABLE') return [].filter.call(table.children, function (c) { return c.tagName !== 'P'; });
+            var body = table.tBodies && table.tBodies[0];
+            if (!body) return [];
+            return [].filter.call(body.rows, function (r) { return !(r.cells.length === 1 && r.cells[0].colSpan > 1); });
+        }
+        function applyFilter(table) {
+            var st = table._bw; if (!st) return;
+            var q = st.input.value.trim().toLowerCase();
+            var rows = dataRows(table), shown = 0;
+            rows.forEach(function (r) {
+                var hit = !q || r.textContent.toLowerCase().indexOf(q) !== -1;
+                r.style.display = hit ? '' : 'none';
+                if (hit) shown++;
+            });
+            st.count.textContent = q ? ('Showing ' + shown + ' of ' + rows.length) : (rows.length + (table.tagName === 'TABLE' ? ' rows' : ' entries'));
+        }
+        function enhance(table) {
+            if (table._bw) { applyFilter(table); return; }
+            if (table.closest('[data-no-search], .bw-dialog')) return;
+            if (dataRows(table).length < MIN_ROWS) return;
+            var isList = table.tagName !== 'TABLE';
+            var anchor = !isList && table.parentElement && /overflow-(x-)?auto/.test(table.parentElement.className || '') ? table.parentElement : table;
+            var tools = document.createElement('div'); tools.className = 'bw-table-tools';
+            var wrap = document.createElement('div'); wrap.className = 'bw-search';
+            var ico = document.createElement('i'); ico.className = 'fas fa-search';
+            var input = document.createElement('input'); input.type = 'search'; input.placeholder = isList ? 'Search this list' : 'Search this table'; input.setAttribute('aria-label', input.placeholder);
+            var count = document.createElement('span'); count.className = 'bw-count';
+            wrap.appendChild(ico); wrap.appendChild(input); tools.appendChild(wrap); tools.appendChild(count);
+            anchor.parentNode.insertBefore(tools, anchor);
+            table._bw = { input: input, count: count };
+            input.addEventListener('input', function () { applyFilter(table); });
+            applyFilter(table);
+        }
+        var timer = null;
+        function scan() { timer = null; [].forEach.call(document.querySelectorAll('table, [data-bw-search]'), enhance); }
+        function queue() { if (!timer) timer = setTimeout(scan, 250); }
+        document.addEventListener('DOMContentLoaded', function () {
+            scan();
+            new MutationObserver(queue).observe(document.body, { childList: true, subtree: true });
+        });
+    })();
+    </script>
+"""
+
 RESET_PASSWORD_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="en">
@@ -7468,7 +7709,7 @@ RESET_PASSWORD_TEMPLATE = """
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Reset Password - BrightWave</title>
     <script src="https://cdn.tailwindcss.com"></script>
-</head>
+""" + PORTAL_UI_KIT + """</head>
 <body class="bg-gray-900 text-white min-h-screen flex items-center justify-center p-4">
     <div class="w-full max-w-md">
         <div class="text-center mb-8">
@@ -7515,7 +7756,7 @@ LOGIN_TEMPLATE = """
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="apple-mobile-web-app-title" content="BrightWave">
     <script src="https://cdn.tailwindcss.com"></script>
-</head>
+""" + PORTAL_UI_KIT + """</head>
 <body class="bg-gray-900 text-white min-h-screen flex items-center justify-center">
     <div class="max-w-md w-full bg-gray-800 p-8 rounded-lg shadow-lg">
         <div class="text-center mb-8">
@@ -7536,7 +7777,7 @@ LOGIN_TEMPLATE = """
             </div>
             <div>
                 <button type="submit" 
-                        class="w-full bg-slate-600 hover:bg-slate-700 text-white font-medium py-2 px-4 rounded-lg focus:outline-none">
+                        class="w-full bw-btn bw-btn-go">
                     Login
                 </button>
             </div>
@@ -7627,7 +7868,7 @@ SIGNUP_TEMPLATE = """
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
     <meta name="theme-color" content="#475569">
     <script src="https://cdn.tailwindcss.com"></script>
-</head>
+""" + PORTAL_UI_KIT + """</head>
 <body class="bg-gray-900 text-white min-h-screen flex items-center justify-center py-10 px-4">
     <div class="max-w-xl w-full bg-gray-800 p-8 rounded-xl shadow-2xl">
         <div class="text-center mb-6">
@@ -7710,7 +7951,7 @@ SIGNUP_TEMPLATE = """
                 <textarea id="su_notes" rows="2" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm"></textarea>
             </div>
 
-            <button type="submit" class="w-full bg-slate-600 hover:bg-slate-700 text-white font-medium py-2.5 px-4 rounded-lg focus:outline-none transition-colors">Submit Request</button>
+            <button type="submit" class="w-full bw-btn bw-btn-go">Submit Request</button>
             <p id="suMessage" class="text-sm text-center hidden"></p>
         </form>
 
@@ -8288,7 +8529,7 @@ PAYROLL_PANEL_JS = """
         async function prToggleStaffActive(id, makeActive) {
             const s = _prStaff.find(x => x.id === id);
             if (!s) return;
-            if (!makeActive && !confirm(`Deactivate ${s.full_name}? They stop accruing salary from today. Past records are kept.`)) return;
+            if (!makeActive && !await bwConfirm(`Deactivate ${s.full_name}? They stop accruing salary from today. Past records are kept.`)) return;
             try {
                 await fetchData('/admin/api/payroll/staff/' + id, { method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ is_active: makeActive }) });
                 loadPayroll();
@@ -8297,7 +8538,7 @@ PAYROLL_PANEL_JS = """
 
         async function prDeleteStaff(id) {
             const s = _prStaff.find(x => x.id === id);
-            if (!s || !confirm(`Remove ${s.full_name} from the roster entirely? Only possible when they have no payment records.`)) return;
+            if (!s || !await bwConfirm(`Remove ${s.full_name} from the roster entirely? Only possible when they have no payment records.`)) return;
             try { await fetchData('/admin/api/payroll/staff/' + id, { method: 'DELETE' }); loadPayroll(); }
             catch (e) { alert(e.message || 'Error removing staff'); }
         }
@@ -8398,7 +8639,7 @@ PAYROLL_PANEL_JS = """
         function prEditPayment(id) { const p = prFindPayment(id); if (p) prOpenPayModal(null, p); }
 
         async function prDeletePayment(id) {
-            if (!confirm('Permanently delete this payment record? The outstanding balance will go back up.')) return;
+            if (!await bwConfirm('Permanently delete this payment record? The outstanding balance will go back up.')) return;
             try { await fetchData('/admin/api/payroll/pay/' + id, { method: 'DELETE' }); loadPayroll(); }
             catch (e) { alert(e.message || 'Error deleting payment'); }
         }
@@ -8588,7 +8829,7 @@ PAYROLL_PANEL_JS = """
             } catch (e) { prMsg('prAckMsg', e.message || 'Could not record acknowledgement', false); }
         }
         async function prVoidStatement(statementId, employeeId) {
-            if (!confirm('Void this issued statement? It will no longer be on record.')) return;
+            if (!await bwConfirm('Void this issued statement? It will no longer be on record.')) return;
             try { await fetchData('/admin/api/payroll/statements/' + statementId, { method: 'DELETE' }); prLoadStatementHistory(employeeId); }
             catch (e) { alert(e.message || 'Could not void'); }
         }
@@ -8683,7 +8924,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
             td, th { padding-top: 0.35rem !important; padding-bottom: 0.35rem !important; }
         }
     </style>
-</head>
+""" + PORTAL_UI_KIT + """</head>
 <body class="bg-gray-900 text-white min-h-screen overflow-x-hidden">
 
     <!-- Loading splash -->
@@ -9682,7 +9923,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
                         <select id="ceoExpenseCategoryFilter" class="px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-xs"><option value="">All categories</option><option value="materials">Materials</option><option value="labour">Labour</option><option value="transport">Transport</option><option value="equipment">Equipment</option><option value="permits">Permits</option><option value="land">Land</option><option value="other">Other</option></select>
                         <label class="inline-flex items-center gap-2 text-xs text-gray-400 px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg"><input type="checkbox" id="ceoExpenseReceiptOnly" class="rounded border-gray-500 bg-gray-800">Receipts only</label>
                     </div>
-                    <div id="ceoExpenseList" class="space-y-3"></div>
+                    <div id="ceoExpenseList" data-bw-search class="space-y-3"></div>
                 </div>
             </div>
         </section>
@@ -9745,7 +9986,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
                 </div>
             </div>
             <!-- Records list -->
-            <div id="ceoMaintList" class="space-y-3"><p class="text-gray-500 text-sm text-center py-8">Loading...</p></div>
+            <div id="ceoMaintList" data-bw-search class="space-y-3"><p class="text-gray-500 text-sm text-center py-8">Loading...</p></div>
         </section>
 
         <section id="contentSection" class="mb-8 hidden">
@@ -10543,7 +10784,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         }
 
         async function editPropertyBudget(propId, currentBudget) {
-            const amount = prompt('Set Capital Budget (₦) for this project:', currentBudget || '');
+            const amount = await bwPrompt('Set Capital Budget (₦) for this project:', currentBudget || '');
             if (amount === null) return;
             if (isNaN(amount) || Number(amount) < 0) { alert('Enter a valid amount'); return; }
             try {
@@ -10837,7 +11078,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         }
 
         async function clearHeroBg() {
-            if (!confirm('Remove the custom hero background? The site will fall back to the default photo slideshow.')) return;
+            if (!await bwConfirm('Remove the custom hero background? The site will fall back to the default photo slideshow.')) return;
             try {
                 await fetchData('/admin/api/site-content', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ 'home.hero_bg_path': '' }) });
                 document.getElementById('heroBgPreviewWrap').classList.add('hidden');
@@ -10918,7 +11159,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         }
 
         async function deleteTeamMember(id) {
-            if (!confirm('Remove this team member from the site?')) return;
+            if (!await bwConfirm('Remove this team member from the site?')) return;
             try {
                 await fetchData(`/admin/api/team-members/${id}`, { method: 'DELETE' });
                 loadTeamMembers();
@@ -10957,7 +11198,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         }
 
         async function deleteProperty(id) {
-            if (confirm('Are you sure you want to delete this property?')) {
+            if (await bwConfirm('Are you sure you want to delete this property?')) {
                 try {
                     const response = await fetchData(`/admin/api/properties/${id}`, {
                         method: 'DELETE'
@@ -11586,7 +11827,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
 
         async function ceoDeleteMaint(id, prefix) {
             prefix = prefix || 'ceo';
-            if (!confirm('Remove this maintenance record?')) return;
+            if (!await bwConfirm('Remove this maintenance record?')) return;
             try {
                 await fetchData('/admin/api/maintenance/' + id, { method: 'DELETE' });
                 await loadMaintenanceRecords(prefix);
@@ -11676,7 +11917,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         }
 
         async function ceoApproveExpense(id, status) {
-            if (!confirm('Mark expense as ' + status + '?')) return;
+            if (!await bwConfirm('Mark expense as ' + status + '?')) return;
             try {
                 await fetchData('/admin/api/project-expenses/' + id, {
                     method: 'PUT',
@@ -11689,7 +11930,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         }
 
         async function ceoDeleteExpense(id) {
-            if (!confirm('Permanently remove this expense?')) return;
+            if (!await bwConfirm('Permanently remove this expense?')) return;
             try {
                 await fetchData('/admin/api/project-expenses/' + id, { method: 'DELETE' });
                 await ceoLoadExpenses(undefined, true);
@@ -12056,7 +12297,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         }
 
         async function deleteAccount(id) {
-            if (!confirm('Delete this account permanently? This cannot be undone.')) return;
+            if (!await bwConfirm('Delete this account permanently? This cannot be undone.')) return;
             try {
                 await fetchData('/admin/api/accounts/' + id, { method: 'DELETE' });
                 loadAccounts();
@@ -12276,7 +12517,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         });
 
         async function deleteInvestor(id) {
-            if (!confirm('Remove this investor profile? This cannot be undone.')) return;
+            if (!await bwConfirm('Remove this investor profile? This cannot be undone.')) return;
             try {
                 await fetchData('/admin/api/investors/' + id, { method: 'DELETE' });
                 loadInvestors();
@@ -12378,7 +12619,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         }
 
         async function recordCautionFee(tenantId, amountDue) {
-            if (!confirm('Record caution fee payment of ' + fmtNGN(amountDue) + ' for this tenant?')) return;
+            if (!await bwConfirm('Record caution fee payment of ' + fmtNGN(amountDue) + ' for this tenant?')) return;
             try {
                 await fetchData('/admin/api/payments', {
                     method: 'POST',
@@ -12396,7 +12637,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         }
 
         async function vacateTenant(id) {
-            if (!confirm('Mark this tenant as vacated?')) return;
+            if (!await bwConfirm('Mark this tenant as vacated?')) return;
             try {
                 await fetchData('/admin/api/tenants/' + id, { method: 'DELETE' });
                 loadTenants(document.getElementById('tnFilterStatus').value);
@@ -12609,7 +12850,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         });
 
         async function deleteUnitType(id) {
-            if (!confirm('Delete this unit type? This cannot be undone.')) return;
+            if (!await bwConfirm('Delete this unit type? This cannot be undone.')) return;
             try {
                 await fetchData('/admin/api/unit-types/' + id, { method: 'DELETE' });
                 loadUnitTypes();
@@ -12780,7 +13021,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         }
 
         async function approveSignup(id) {
-            if (!confirm('Approve this signup? This creates an active account immediately.')) return;
+            if (!await bwConfirm('Approve this signup? This creates an active account immediately.')) return;
             try {
                 const res = await fetchData('/admin/api/signups/' + id + '/approve', { method: 'POST' });
                 alert(res.message || 'Approved');
@@ -12790,7 +13031,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         }
 
         async function rejectSignup(id) {
-            const reason = prompt('Reason for rejection (optional, shown to no one but you):', '');
+            const reason = await bwPrompt('Reason for rejection (optional, shown to no one but you):', '');
             if (reason === null) return;  // cancelled
             try {
                 const res = await fetchData('/admin/api/signups/' + id + '/reject', {
@@ -12977,7 +13218,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         }
 
         async function deleteCeoPayment(paymentId) {
-            if (!confirm('Remove this payment record?')) return;
+            if (!await bwConfirm('Remove this payment record?')) return;
             try {
                 await fetchData('/admin/api/payments/' + paymentId, { method: 'DELETE' });
                 cancelCeoPaymentEdit();
@@ -12987,7 +13228,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         }
 
         async function hardDeleteTenant(id) {
-            if (!confirm('Permanently remove this tenant record? This cannot be undone.')) return;
+            if (!await bwConfirm('Permanently remove this tenant record? This cannot be undone.')) return;
             try {
                 await fetchData('/admin/api/tenants/' + id + '?hard=1', { method: 'DELETE' });
                 loadTenants(document.getElementById('tnFilterStatus').value);
@@ -13220,7 +13461,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         async function deleteResidentTerms() {
             const pid = document.getElementById('rtcProperty').value;
             if (!pid) return;
-            if (!confirm('Remove the custom terms for this property? It will go back to using the general template.')) return;
+            if (!await bwConfirm('Remove the custom terms for this property? It will go back to using the general template.')) return;
             const msgEl = document.getElementById('rtcMsg');
             try {
                 const res = await fetchData('/admin/api/resident-terms?property_id=' + pid, { method: 'DELETE' });
@@ -13392,7 +13633,7 @@ body{font-family:'Times New Roman',serif;color:#000;background:#fff;font-size:11
         }
 
         async function deleteConstructionUpdate(id, source) {
-            if (!confirm('Delete this construction update? This cannot be undone.')) return;
+            if (!await bwConfirm('Delete this construction update? This cannot be undone.')) return;
             try {
                 await fetchData('/admin/api/construction-updates/' + id, { method: 'DELETE' });
                 const sel = document.getElementById('ceoConstructionProperty');
@@ -13626,7 +13867,7 @@ ROLE_DASHBOARD_TEMPLATE = """
             .mobile-card-stack { flex-direction: column !important; }
         }
     </style>
-</head>
+""" + PORTAL_UI_KIT + """</head>
 <body class="bg-gray-900 text-white min-h-screen overflow-x-hidden">
 
     <!-- Loading splash -->
@@ -14445,7 +14686,7 @@ ROLE_DASHBOARD_TEMPLATE = """
                             <select id="mgrExpenseCategoryFilter" class="px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-xs"><option value="">All categories</option><option value="materials">Materials</option><option value="labour">Labour</option><option value="transport">Transport</option><option value="equipment">Equipment</option><option value="permits">Permits</option><option value="land">Land</option><option value="other">Other</option></select>
                             <label class="inline-flex items-center gap-2 text-xs text-gray-400 px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg"><input type="checkbox" id="mgrExpenseReceiptOnly" class="rounded border-gray-500 bg-gray-800">Receipts only</label>
                         </div>
-                        <div id="mgrExpenseList" class="space-y-3"></div>
+                        <div id="mgrExpenseList" data-bw-search class="space-y-3"></div>
                     </div>
                 </div>
             </div>
@@ -14505,7 +14746,7 @@ ROLE_DASHBOARD_TEMPLATE = """
                         <span id="mgrMaintMsg" class="text-sm ml-2"></span>
                     </div>
                 </div>
-                <div id="mgrMaintList" class="space-y-3"><p class="text-gray-500 text-sm text-center py-8">Loading...</p></div>
+                <div id="mgrMaintList" data-bw-search class="space-y-3"><p class="text-gray-500 text-sm text-center py-8">Loading...</p></div>
             </div>
 
             {% elif r == 'ACCOUNTANT' %}
@@ -14626,7 +14867,7 @@ ROLE_DASHBOARD_TEMPLATE = """
                     <label class="inline-flex items-center gap-2 text-xs text-gray-400 px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg"><input type="checkbox" id="accExpenseReceiptOnly" onchange="accFilterExpenses()" class="rounded border-gray-500 bg-gray-800">Receipts only</label>
                     <button type="button" onclick="downloadCapitalReport('accExpensePropertyFilter', this)" class="bg-teal-700 hover:bg-teal-600 text-white text-xs font-medium py-2 px-3 rounded-lg inline-flex items-center gap-2" title="Capital report PDF for the selected project, or all projects"><i class="fas fa-file-pdf"></i> PDF Report</button>
                 </div>
-                <div id="accExpenseList" class="space-y-3"></div>
+                <div id="accExpenseList" data-bw-search class="space-y-3"></div>
             </div>
             <!-- Rent Roll -->
             <div id="accBlockRentRoll" class="bg-gray-800 rounded-xl p-4 sm:p-6 mt-6">
@@ -15029,7 +15270,7 @@ ROLE_DASHBOARD_TEMPLATE = """
         }
 
         async function deleteAccountantPayment(paymentId) {
-            if (!confirm('Remove this payment record?')) return;
+            if (!await bwConfirm('Remove this payment record?')) return;
             try {
                 await fetchData('/admin/api/payments/' + paymentId, { method: 'DELETE' });
                 resetAccountantPaymentForm();
@@ -15195,7 +15436,7 @@ ROLE_DASHBOARD_TEMPLATE = """
         }
 
         async function deleteProjectExpense(source, expenseId) {
-            if (!confirm('Remove this expense record?')) return;
+            if (!await bwConfirm('Remove this expense record?')) return;
             const prefix = source === 'mgr' ? 'mgr' : 'ceo';
             try {
                 await fetchData('/admin/api/project-expenses/' + expenseId, { method: 'DELETE' });
@@ -15212,7 +15453,7 @@ ROLE_DASHBOARD_TEMPLATE = """
         }
 
         async function setExpenseApprovalStatus(expenseId, nextStatus, source) {
-            const approvalNote = nextStatus === 'rejected' ? (prompt('Optional rejection note for this expense:', '') || '') : '';
+            const approvalNote = nextStatus === 'rejected' ? (await bwPrompt('Optional rejection note for this expense:', '') || '') : '';
             try {
                 await fetchData('/admin/api/project-expenses/' + expenseId, {
                     method: 'PUT',
@@ -16446,7 +16687,7 @@ ROLE_DASHBOARD_TEMPLATE = """
         }
 
         async function relDeleteLead(id) {
-            if (!confirm('Remove this lead permanently?')) return;
+            if (!await bwConfirm('Remove this lead permanently?')) return;
             try {
                 await fetchData('/admin/api/inquiries/' + id, { method: 'DELETE' });
                 await loadRealtorDashboard();
@@ -16677,7 +16918,7 @@ ROLE_DASHBOARD_TEMPLATE = """
         });
 
         async function vacateRoleTenant(id) {
-            if (!confirm('Mark this tenant as vacated?')) return;
+            if (!await bwConfirm('Mark this tenant as vacated?')) return;
             try {
                 await fetchData('/admin/api/tenants/' + id, { method: 'DELETE' });
                 await loadManagerDashboard();
@@ -16934,7 +17175,7 @@ ROLE_DASHBOARD_TEMPLATE = """
         });
 
         async function deleteConstructionUpdate(id, source) {
-            if (!confirm('Delete this construction update? This cannot be undone.')) return;
+            if (!await bwConfirm('Delete this construction update? This cannot be undone.')) return;
             try {
                 await fetchData('/admin/api/construction-updates/' + id, { method: 'DELETE' });
                 const prefix = source === 'mgr' ? 'mgr' : 'ceo';
@@ -17117,7 +17358,7 @@ ROLE_DASHBOARD_TEMPLATE = """
         }
 
         async function mgrDeleteMaint(id) {
-            if (!confirm('Remove this maintenance record?')) return;
+            if (!await bwConfirm('Remove this maintenance record?')) return;
             try {
                 await fetchData('/admin/api/maintenance/' + id, { method: 'DELETE' });
                 await loadMaintenanceRecords('mgr');
