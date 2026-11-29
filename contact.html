@@ -8,15 +8,15 @@
   <meta name="description" content="Get in touch with BrightWave Habitat Enterprise. Enquire about student accommodation, land opportunities, residential homes, or any property matter." />
   <meta property="og:title" content="Contact | BrightWave Habitat Enterprise" />
   <meta property="og:description" content="Reach BrightWave by email or WhatsApp for student accommodation, land, homes, and general property enquiries." />
-  <meta property="og:image" content="https://www.brightwavehabitat.com/assets/images/brightwave-hero-water-estate.jpg" />
-  <meta property="og:image:alt" content="BrightWave Habitat premium waterfront estate visual" />
+  <meta property="og:image" content="https://www.brightwavehabitat.com/assets/images/phase1/phase1-main-entrance.jpg" />
+  <meta property="og:image:alt" content="BrightWave Apartment Phase 1 entrance in Malete" />
   <meta property="og:url" content="https://www.brightwavehabitat.com/contact" />
   <meta property="og:type" content="website" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Contact | BrightWave Habitat Enterprise" />
   <meta name="twitter:description" content="Reach BrightWave by email or WhatsApp for student accommodation, land, homes, and general property enquiries." />
-  <meta name="twitter:image" content="https://www.brightwavehabitat.com/assets/images/brightwave-hero-water-estate.jpg" />
-  <meta name="twitter:image:alt" content="BrightWave Habitat premium waterfront estate visual" />
+  <meta name="twitter:image" content="https://www.brightwavehabitat.com/assets/images/phase1/phase1-main-entrance.jpg" />
+  <meta name="twitter:image:alt" content="BrightWave Apartment Phase 1 entrance in Malete" />
   <title>Contact | BrightWave Habitat Enterprise</title>
   <link rel="icon" type="image/png" sizes="192x192" href="/assets/images/icon-192.png?v=2" />
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2" />
@@ -35,7 +35,7 @@
     .contact-hero{
       background:
         linear-gradient(135deg, rgba(18, 28, 43, 0.74), rgba(10, 16, 26, 0.92)),
-        url('/assets/images/brightwave-hero-water-estate.jpg') center/cover no-repeat;
+        url('/assets/images/phase1/phase1-main-entrance.jpg') center/cover no-repeat;
     }
     .field-input{
       width:100%;
@@ -113,7 +113,7 @@
             <p class="section-kicker mb-4">Get in touch</p>
             <h1 class="brand-display text-5xl md:text-7xl font-semibold leading-[0.96] mb-6">Start a direct conversation with BrightWave.</h1>
             <p class="section-lead max-w-3xl text-white/80">
-              Whether you are a student looking for accommodation, a parent enquiring about safety and rates, or an investor with a broader interest — the right next step is a direct message.
+              Whether you are a student looking for accommodation, a parent enquiring about safety and rates, or an investor, the next step is a direct message.
             </p>
           </div>
           <aside class="surface-panel rounded-[2rem] p-8">
@@ -173,7 +173,8 @@
                 <label class="mb-2 block text-sm font-semibold uppercase tracking-[0.16em] text-white/60" for="interest">Area of interest</label>
                 <select id="interest" name="interest" class="field-input" required>
                   <option value="">I'm interested in...</option>
-                  <option value="student-hostel">Student Hostels</option>
+                  <option value="student-hostel">Student Apartments (Phase 1)</option>
+                  <option value="shortlet">Shortlet, Lekki (coming soon)</option>
                   <option value="land-purchase">Land Purchase</option>
                   <option value="residential-home">Residential Homes</option>
                   <option value="estate-development">Estate Development</option>
@@ -182,7 +183,7 @@
               </div>
               <div>
                 <label class="mb-2 block text-sm font-semibold uppercase tracking-[0.16em] text-white/60" for="message">Your message</label>
-                <textarea id="message" name="message" class="field-input min-h-[180px]" placeholder="Tell BrightWave what you're looking for — rates, availability, inspection, or a general question." required></textarea>
+                <textarea id="message" name="message" class="field-input min-h-[180px]" placeholder="Tell us what you need: rates, availability, an inspection, or a general question." required></textarea>
               </div>
               <p class="text-sm leading-7 text-white/55">This opens your device email app with your message drafted so you can send it directly from Gmail, Outlook, Apple Mail, or any mail app you use.</p>
               <button id="submitButton" type="submit" class="brand-button justify-center">
@@ -247,7 +248,7 @@
             <div class="surface-panel rounded-[2rem] p-8">
               <p class="section-kicker mb-3">What to include</p>
               <ul class="space-y-3 text-sm leading-7 text-white/70">
-                <li class="flex items-start gap-3"><i class="fas fa-check text-[var(--bw-accent)] mt-1 flex-shrink-0"></i>What you're enquiring about (hostel, land, home)</li>
+                <li class="flex items-start gap-3"><i class="fas fa-check text-[var(--bw-accent)] mt-1 flex-shrink-0"></i>What you're enquiring about (student apartment, land, home, shortlet)</li>
                 <li class="flex items-start gap-3"><i class="fas fa-check text-[var(--bw-sea)] mt-1 flex-shrink-0"></i>Your move-in timeline or purchase intent</li>
                 <li class="flex items-start gap-3"><i class="fas fa-check text-white/60 mt-1 flex-shrink-0"></i>Whether you want rates, an inspection, or more detail</li>
               </ul>
@@ -269,7 +270,7 @@
               <p class="text-xs uppercase tracking-[0.24em] text-white/55">Habitat Enterprise</p>
             </div>
           </div>
-          <p class="mt-4 max-w-sm text-sm leading-7 text-white/60">A property brand focused on credible delivery, sharper presentation, and a stronger customer experience across hostels, land, and residential growth.</p>
+          <p class="mt-4 max-w-sm text-sm leading-7 text-white/60">Student apartments, land and homes in Nigeria, built and managed by one team.</p>
         </div>
         <div>
           <p class="section-kicker mb-4">Navigate</p>
@@ -331,7 +332,8 @@
         const interest = formData.get('interest');
         const message = formData.get('message');
         const interestLabels = {
-          'student-hostel': 'Student Hostels',
+          'student-hostel': 'Student Apartments (Phase 1)',
+          'shortlet': 'Shortlet, Lekki',
           'land-purchase': 'Land Purchase',
           'residential-home': 'Residential Homes',
           'estate-development': 'Estate Development',

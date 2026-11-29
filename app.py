@@ -502,10 +502,10 @@ class PendingSignup(db.Model):
 CAUTION_FEE_NGN = 50000
 
 DEFAULT_SITE_CONTENT = {
-    'home.hero_badge': 'Trusted property for students, families, and investors',
-    'home.hero_title': 'Property opportunities in Nigeria, presented with real proof and clear process.',
-    'home.hero_subtitle': 'BrightWave Habitat Enterprise serves clients looking for live student accommodation, credible land opportunities, family homes, and long-term estate projects, starting with an active flagship already operating in Malete, Kwara State.',
-    'home.about_intro': 'BrightWave Habitat Enterprise is a Nigerian property business focused on student accommodation, land opportunities, residential homes, and estate growth, with BrightWave Hostel Phase 1 in Malete as the first live proof of delivery.',
+    'home.hero_badge': 'Opening December 2026 in Malete',
+    'home.hero_title': 'Your own student apartment, close to KWASU.',
+    'home.hero_subtitle': 'BrightWave Apartment Phase 1 has 10 self-contained units, each with its own bedroom, bathroom and kitchen. Solar backup, water, CCTV and 24/7 security are on site. Rentals begin mid December and reservations are open now.',
+    'home.about_intro': 'BrightWave Habitat Enterprise is a Nigerian property company founded in September 2024. Our first project, BrightWave Apartment Phase 1 in Malete, opens in December 2026. Land, family homes and a Lekki shortlet come next.',
     'home.hero_bg_path': '',
     'home.video_url': '',
     'home.video_section_title': 'See BrightWave in Action',
@@ -513,21 +513,34 @@ DEFAULT_SITE_CONTENT = {
     'home.announcement_text': '',
     'home.announcement_enabled': 'false',
     'home.services_heading': 'Our Services',
-    'home.services_lead': 'BrightWave operates across student accommodation, land transactions, homes, and estate development, with each offer presented according to its real stage and readiness.',
+    'home.services_lead': 'We build and manage student apartments today. Land, homes and estates follow as each one is ready.',
     'site.contact_email': 'brightwavehabitat@gmail.com',
     'site.contact_phone': '+234 803 766 9462',
     'site.contact_address': 'Malete, Kwara State, Nigeria',
-    'site.footer_company_desc': 'Building trusted property opportunities across Nigeria with clarity, credibility, and a focus on real delivery.',
+    'site.footer_company_desc': 'Student apartments, land and homes in Nigeria, built and managed by one team.',
     'site.wa_number_hostel': '2348037669462',
     'site.wa_number_land': '2349038402914',
     'site.wa_number_home': '2349075381905',
     'site.social_facebook': 'https://www.facebook.com/share/19BvJAymc3/?mibextid=wwXIfr',
     'site.social_twitter': 'https://x.com/brightwave__?s=21',
     'site.social_instagram': 'https://www.instagram.com/brightwave___?igsh=MXN3NHAzdGU1a2ppaQ%3D&utm_-source=qr',
-    'about.hero_subtitle': 'A focused Nigerian property company building credibility through real delivery, clear communication, and a premium standard of presentation.',
-    'about.intro_body': 'BrightWave Habitat Enterprise is a Nigerian real estate business founded to compete at the top end of trust and presentation. We serve students, families, and investors through student hostels, land opportunities, residential homes, and estate development, with Phase 1 in Malete as the first live proof of our standard.',
+    'about.hero_subtitle': 'BrightWave Habitat Enterprise was founded in September 2024. Our first project, a block of 10 student apartments in Malete, opens in December 2026. Land, homes and a Lekki shortlet follow.',
+    'about.intro_body': 'BrightWave Habitat Enterprise is a Nigerian real estate business founded to build housing people can trust. BrightWave Apartment Phase 1 in Malete is our first project and opens in December 2026. More student housing, land and residential projects are planned and will be listed as each one is ready.',
     'about.team_heading': 'Meet the Active Team',
     'about.team_subheading': 'The people currently responsible for delivery, operations, and client support at BrightWave.'
+}
+
+# Defaults in use until the November 2026 copy rewrite. Rows still holding these
+# untouched values are moved to the new defaults; edited rows are left alone.
+NOV2026_LEGACY_SITE_CONTENT = {
+    'home.hero_badge': 'Trusted property for students, families, and investors',
+    'home.hero_title': 'Property opportunities in Nigeria, presented with real proof and clear process.',
+    'home.hero_subtitle': 'BrightWave Habitat Enterprise serves clients looking for live student accommodation, credible land opportunities, family homes, and long-term estate projects, starting with an active flagship already operating in Malete, Kwara State.',
+    'home.about_intro': 'BrightWave Habitat Enterprise is a Nigerian property business focused on student accommodation, land opportunities, residential homes, and estate growth, with BrightWave Hostel Phase 1 in Malete as the first live proof of delivery.',
+    'home.services_lead': 'BrightWave operates across student accommodation, land transactions, homes, and estate development, with each offer presented according to its real stage and readiness.',
+    'site.footer_company_desc': 'Building trusted property opportunities across Nigeria with clarity, credibility, and a focus on real delivery.',
+    'about.hero_subtitle': 'A focused Nigerian property company building credibility through real delivery, clear communication, and a premium standard of presentation.',
+    'about.intro_body': 'BrightWave Habitat Enterprise is a Nigerian real estate business founded to compete at the top end of trust and presentation. We serve students, families, and investors through student hostels, land opportunities, residential homes, and estate development, with Phase 1 in Malete as the first live proof of our standard.',
 }
 
 LEGACY_SITE_CONTENT = {
@@ -595,7 +608,7 @@ def ensure_cms_baseline():
             if not existing_item:
                 db.session.add(SiteContent(slug=slug, value=value))
                 changes_made = True
-            elif existing_item.value in {LEGACY_SITE_CONTENT.get(slug), OLDER_LEGACY_SITE_CONTENT.get(slug)}:
+            elif existing_item.value in {LEGACY_SITE_CONTENT.get(slug), OLDER_LEGACY_SITE_CONTENT.get(slug), NOV2026_LEGACY_SITE_CONTENT.get(slug)}:
                 existing_item.value = value
                 changes_made = True
 
@@ -652,6 +665,8 @@ def ensure_runtime_schema_updates():
         db.session.execute(text("UPDATE property SET title = 'BrightWave Phase 1 Apartment' WHERE title = 'BrightWave Phase 1 Hostel'"))
         db.session.execute(text("UPDATE property SET title = 'BrightWave Apartment Phase 2' WHERE title = 'BrightWave Hostel Phase 2'"))
         db.session.execute(text("UPDATE property SET title = 'BrightWave Apartment Phase 3' WHERE title = 'BrightWave Hostel Phase 3'"))
+        # Phase 1 opens mid December 2026; only the untouched seed wording is changed
+        db.session.execute(text("UPDATE property SET price_type = 'Opening December 2026' WHERE price_type = 'Now Open - Contact for Rates'"))
 
     # Clear placeholder capital_budget values from seed data on planning/pending properties
     # that have no recorded expenses — these were example values not set by the user
@@ -1008,7 +1023,7 @@ def init_sample_data():
         description='Modern 10-room self-contained apartment near KWASU with private bathrooms, kitchens, 24/7 security, and solar power.',
         property_type='hostel',
         location='Malete, Kwara State, Nigeria',
-        price=None, price_type='Now Open - Contact for Rates',
+        price=None, price_type='Opening December 2026',
         total_rooms=10, available_rooms=10,
         amenities=['Private Bathroom','Private Kitchen','24/7 Security','Solar Power','CCTV','Water Supply','Parking Space'],
         images=['images/phase1/phase1-main-entrance.jpg', 'images/phase1/phase1-aerial-topview.jpg'],
