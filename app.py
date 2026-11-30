@@ -532,6 +532,10 @@ DEFAULT_SITE_CONTENT = {
 
 # Defaults in use until the November 2026 copy rewrite. Rows still holding these
 # untouched values are moved to the new defaults; edited rows are left alone.
+SHORTLET_DESCRIPTION = ('A 4-bedroom home with a private pool in Lekki Avana Phase 2, Sangotedo, Lagos. '
+                        'Made for family stays and group getaways, booked by the night. '
+                        'Opening dates will be announced here.')
+
 NOV2026_LEGACY_SITE_CONTENT = {
     'home.hero_badge': 'Trusted property for students, families, and investors',
     'home.hero_title': 'Property opportunities in Nigeria, presented with real proof and clear process.',
@@ -1090,8 +1094,17 @@ def init_sample_data():
         featured=False, status='active'
     )
 
+    shortlet_lekki = Property(
+        title='BrightWave Shortlet, Lekki',
+        description=SHORTLET_DESCRIPTION,
+        property_type='shortlet', location='Lekki Avana Phase 2, Sangotedo, Lagos',
+        price=100000, price_type='per night', total_rooms=4,
+        amenities=['4 bedrooms', 'Private pool', 'Whole house to yourself'],
+        images=[], construction_status='coming-soon', featured=False, status='active'
+    )
+
     db.session.add_all([
-        phase1, phase2, phase3,
+        phase1, phase2, phase3, shortlet_lekki,
         land_obada_ikija, land_fate,
         home_adewole
     ])
@@ -2269,9 +2282,10 @@ def get_properties():
             ),
             case(
                 (Property.property_type == 'hostel', 0),
-                (Property.property_type == 'residential', 1),
-                (Property.property_type == 'land', 2),
-                else_=3
+                (Property.property_type == 'shortlet', 1),
+                (Property.property_type == 'residential', 2),
+                (Property.property_type == 'land', 3),
+                else_=4
             ),
             Property.created_at.desc()
         ).all()
@@ -3367,6 +3381,7 @@ def admin_properties():
             return jsonify([{
                 'id': prop.id,
                 'title': prop.title,
+                'description': prop.description,
                 'property_type': prop.property_type,
                 'location': prop.location,
                 'price': prop.price,
@@ -3460,15 +3475,16 @@ def admin_property_detail(property_id):
             property.location = data['location']
             property.price = data.get('price')
             property.price_type = data.get('price_type')
-            property.total_rooms = data.get('total_rooms')
-            property.available_rooms = data.get('available_rooms')
-            property.size = data.get('size')
-            property.amenities = data.get('amenities', [])
-            property.images = data.get('images', [])
-            property.status = data.get('status', 'active')
+            property.total_rooms = data.get('total_rooms', property.total_rooms)
+            property.available_rooms = data.get('available_rooms', property.available_rooms)
+            property.size = data.get('size', property.size)
+            property.amenities = data.get('amenities', property.amenities or [])
+            property.images = data.get('images', property.images or [])
+            property.status = data.get('status', property.status or 'active')
             property.construction_status = data.get('construction_status')
             property.capital_budget = float(data['capital_budget']) if data.get('capital_budget') not in (None, '') else None
-            property.completion_date = completion_date
+            if 'completion_date' in data:
+                property.completion_date = completion_date
             property.featured = data.get('featured', False)
             property.updated_at = datetime.utcnow()
             
@@ -9747,7 +9763,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
 
         <!-- Add Property Form -->
         <section id="propertiesSection" class="mb-8 hidden">
-            <h2 class="text-xl font-semibold mb-4">Add New Property</h2>
+            <h2 id="propertyFormHeading" class="text-xl font-semibold mb-4">Add New Property</h2>
             <div class="bg-gray-800 p-4 rounded-lg">
                 <form id="addPropertyForm" class="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div>
@@ -9758,6 +9774,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
                         <label class="block text-sm font-medium mb-2">Property Type</label>
                         <select id="property_type" required class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg">
                             <option value="hostel">Apartment</option>
+                            <option value="shortlet">Shortlet (Airbnb)</option>
                             <option value="land">Land</option>
                             <option value="residential">Residential</option>
                         </select>
@@ -9780,6 +9797,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
                             <option value="">Select</option>
                             <option value="per session">Per Session</option>
                             <option value="per year">Per Year</option>
+                            <option value="per night">Per Night</option>
                             <option value="per plot">Per Plot</option>
                             <option value="total">Total</option>
                         </select>
@@ -9789,7 +9807,9 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
                         <select id="construction_status" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg">
                             <option value="">Select</option>
                             <option value="completed">Completed</option>
+                            <option value="ongoing-final">Under construction (final stage)</option>
                             <option value="ongoing">Ongoing</option>
+                            <option value="coming-soon">Coming soon</option>
                             <option value="planning">Planning</option>
                         </select>
                     </div>
@@ -9802,7 +9822,8 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
                             <input type="checkbox" id="featured" class="mr-2">
                             <span class="text-sm font-medium">Featured Property</span>
                         </label>
-                        <button type="submit" class="bg-slate-600 hover:bg-slate-700 text-white font-medium py-2 px-4 rounded-lg">Add Property</button>
+                        <button type="submit" id="propertySubmitBtn" class="bg-slate-600 hover:bg-slate-700 text-white font-medium py-2 px-4 rounded-lg">Add Property</button>
+                        <button type="button" id="propertyCancelEditBtn" onclick="cancelPropertyEdit()" class="hidden text-sm text-gray-300 hover:text-white underline">Cancel edit</button>
                     </div>
                 </form>
             </div>
@@ -10762,6 +10783,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         async function loadProperties() {
             try {
                 const properties = await fetchData('/admin/api/properties');
+                window._propCache = properties;
                 document.getElementById('propertiesTable').innerHTML = properties.map(prop => `
                     <tr class="border-b border-gray-600">
                         <td class="py-2">${esc(prop.title)}</td>
@@ -10773,6 +10795,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
                         <td class="py-2">${prop.construction_status || 'N/A'}</td>
                         <td class="py-2">${prop.capital_budget ? fmtNGN(prop.capital_budget) : '—'}</td>
                         <td class="py-2 flex items-center gap-3">
+                            <button onclick="editProperty(${prop.id})" class="text-sky-300 hover:text-sky-200 text-xs">Edit</button>
                             <button onclick="editPropertyBudget(${prop.id}, ${prop.capital_budget || 0})" class="text-amber-400 hover:text-amber-300 text-xs">Edit Budget</button>
                             <button onclick="deleteProperty(${prop.id})" class="text-red-400 hover:underline text-xs">Delete</button>
                         </td>
@@ -10781,6 +10804,45 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
             } catch (error) {
                 console.error('Error loading properties:', error);
             }
+        }
+
+        function setPropertySelect(id, value) {
+            const sel = document.getElementById(id);
+            if (!sel) return;
+            const v = value == null ? '' : String(value);
+            if (v && ![...sel.options].some(o => o.value === v)) {
+                const o = document.createElement('option');
+                o.value = v; o.textContent = v;
+                sel.appendChild(o);
+            }
+            sel.value = v;
+        }
+
+        function editProperty(propId) {
+            const prop = (window._propCache || []).find(p => p.id === propId);
+            if (!prop) { alert('Could not load this property. Refresh and try again.'); return; }
+            window._editPropId = propId;
+            document.getElementById('title').value = prop.title || '';
+            document.getElementById('description').value = prop.description || '';
+            document.getElementById('location').value = prop.location || '';
+            document.getElementById('price').value = prop.price == null ? '' : prop.price;
+            document.getElementById('capital_budget').value = prop.capital_budget == null ? '' : prop.capital_budget;
+            document.getElementById('featured').checked = !!prop.featured;
+            setPropertySelect('property_type', prop.property_type);
+            setPropertySelect('price_type', prop.price_type);
+            setPropertySelect('construction_status', prop.construction_status);
+            document.getElementById('propertyFormHeading').textContent = 'Edit Property: ' + (prop.title || '');
+            document.getElementById('propertySubmitBtn').textContent = 'Save Changes';
+            document.getElementById('propertyCancelEditBtn').classList.remove('hidden');
+            document.getElementById('propertyFormHeading').scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+
+        function cancelPropertyEdit() {
+            window._editPropId = null;
+            document.getElementById('addPropertyForm').reset();
+            document.getElementById('propertyFormHeading').textContent = 'Add New Property';
+            document.getElementById('propertySubmitBtn').textContent = 'Add Property';
+            document.getElementById('propertyCancelEditBtn').classList.add('hidden');
         }
 
         async function editPropertyBudget(propId, currentBudget) {
@@ -11330,18 +11392,19 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
                 featured: document.getElementById('featured').checked
             };
 
+            const editingId = window._editPropId;
             try {
-                const response = await fetchData('/admin/api/properties', {
-                    method: 'POST',
+                const response = await fetchData(editingId ? '/admin/api/properties/' + editingId : '/admin/api/properties', {
+                    method: editingId ? 'PUT' : 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(propertyData)
                 });
-                alert('Property added successfully');
-                document.getElementById('addPropertyForm').reset();
+                alert(editingId ? 'Property updated. The website shows the change straight away.' : 'Property added successfully');
+                cancelPropertyEdit();
                 loadProperties();
                 loadStats();
             } catch (error) {
-                alert('Error adding property');
+                alert((error && error.message) || (editingId ? 'Error saving property' : 'Error adding property'));
             }
         });
 

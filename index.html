@@ -365,6 +365,7 @@
         <div class="bg-gray-800 rounded-xl p-2 flex flex-wrap gap-2">
           <button type="button" class="property-filter active bg-slate-600 text-white px-6 py-2 rounded-lg transition-all duration-300" data-filter="all" aria-pressed="true">All</button>
           <button type="button" class="property-filter hover:bg-gray-700 px-6 py-2 rounded-lg transition-all duration-300" data-filter="hostel" aria-pressed="false">Student housing</button>
+          <button type="button" class="property-filter hover:bg-gray-700 px-6 py-2 rounded-lg transition-all duration-300" data-filter="shortlet" aria-pressed="false">Shortlet</button>
           <button type="button" class="property-filter hover:bg-gray-700 px-6 py-2 rounded-lg transition-all duration-300" data-filter="land" aria-pressed="false">Land</button>
           <button type="button" class="property-filter hover:bg-gray-700 px-6 py-2 rounded-lg transition-all duration-300" data-filter="residential" aria-pressed="false">Homes</button>
         </div>
@@ -381,9 +382,10 @@
     <div class="container mx-auto px-4">
       <div class="surface-panel shortlet-band rounded-[2rem] p-7 md:p-10 grid grid-cols-1 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,0.9fr)] gap-8 items-center">
         <div>
-          <span class="inline-block bg-amber-500 text-slate-900 px-3 py-1 rounded-full text-xs font-bold tracking-wide uppercase mb-4">Coming soon</span>
+          <span class="inline-block bg-amber-500 text-slate-900 px-3 py-1 rounded-full text-xs font-bold tracking-wide uppercase mb-4">Shortlet (Airbnb) &middot; Coming soon</span>
           <h2 class="brand-display text-3xl md:text-4xl font-semibold mb-4">BrightWave Shortlet, <span class="gradient-text">Lekki</span></h2>
-          <p class="text-slate-300 leading-7 max-w-xl">A 4-bedroom home with a private pool in Lekki Avana Phase 2, Sangotedo, Lagos. Made for family stays and group getaways, booked by the night. Opening dates will be announced here.</p>
+          <p id="shortletPrice" class="hidden text-xl font-bold text-[var(--bw-accent)] mb-3"></p>
+          <p id="shortletDesc" class="text-slate-300 leading-7 max-w-xl">A 4-bedroom home with a private pool in Lekki Avana Phase 2, Sangotedo, Lagos. Made for family stays and group getaways, booked by the night. Opening dates will be announced here.</p>
           <a id="shortletNotify" href="https://wa.me/2348037669462?text=Hello%20BrightWave%2C%20please%20notify%20me%20when%20the%20Lekki%20shortlet%20opens." target="_blank" rel="noopener" class="brand-button-secondary mt-6 inline-flex">
             <i class="fab fa-whatsapp text-lg"></i>
             <span>Notify me on WhatsApp</span>
@@ -637,6 +639,9 @@
       <a data-wa="hostel"  class="wa-item block px-4 py-2 text-sm text-gray-800 hover:bg-gray-100 rounded-lg cursor-pointer" role="menuitem">
         <i class="mr-2 fab fa-whatsapp"></i> Student Apartments
       </a>
+      <a data-wa="shortlet" class="wa-item block px-4 py-2 text-sm text-gray-800 hover:bg-gray-100 rounded-lg cursor-pointer" role="menuitem">
+        <i class="mr-2 fab fa-whatsapp"></i> Shortlet (Airbnb), Lekki
+      </a>
       <a data-wa="land"    class="wa-item block px-4 py-2 text-sm text-gray-800 hover:bg-gray-100 rounded-lg cursor-pointer" role="menuitem">
         <i class="mr-2 fab fa-whatsapp"></i> Land Purchase
       </a>
@@ -799,6 +804,7 @@ const whatsappMenu   = document.getElementById('whatsappMenu');
 
 const WA_NUMBERS = {
   hostel: '2348037669462',
+  shortlet: '2348037669462',
   land:   '2349038402914',
   home:   '2349075381905',
 };
@@ -848,7 +854,7 @@ whatsappMenu.querySelectorAll('.wa-item').forEach(a => {
     e.preventDefault();
     const key = a.getAttribute('data-wa');
     if (!key) return;
-    const labelMap = { hostel: 'student apartments', land: 'land purchase', home: 'residential properties' };
+    const labelMap = { shortlet: 'the Lekki shortlet', hostel: 'student apartments', land: 'land purchase', home: 'residential properties' };
     openWa(WA_NUMBERS[key], labelMap[key] || key);
     closeMenu();
   });
@@ -921,7 +927,7 @@ document.addEventListener('keydown', (e) => {
           const waHostel = content['site.wa_number_hostel'];
           const waLand = content['site.wa_number_land'];
           const waHome = content['site.wa_number_home'];
-          if (waHostel) WA_NUMBERS.hostel = waHostel;
+          if (waHostel) { WA_NUMBERS.hostel = waHostel; WA_NUMBERS.shortlet = waHostel; }
           if (waLand) WA_NUMBERS.land = waLand;
           if (waHome) WA_NUMBERS.home = waHome;
           // Custom hero background image
@@ -1014,6 +1020,8 @@ document.addEventListener('keydown', (e) => {
     return '/hostels/phase1';
   }
 
+  if (property.type === 'shortlet') return '#shortlet';
+
   return '/contact';
 }
 
@@ -1085,8 +1093,9 @@ document.addEventListener('keydown', (e) => {
   };
   const typePriority = {
     hostel: 0,
-    residential: 1,
-    land: 2
+    shortlet: 1,
+    residential: 2,
+    land: 3
   };
 
   return {
@@ -1141,9 +1150,22 @@ document.addEventListener('keydown', (e) => {
   return 'w-full h-64 object-cover';
 }
 
+    function updateShortletBand(properties) {
+  const shortlet = (properties || []).find(p => p.type === 'shortlet');
+  const priceEl = document.getElementById('shortletPrice');
+  if (!shortlet || !priceEl) return;
+  if (shortlet.price) {
+    priceEl.textContent = 'From \u20A6' + Number(shortlet.price).toLocaleString() + ' ' + (shortlet.price_type || 'per night').replace(/_/g, ' ');
+    priceEl.classList.remove('hidden');
+  }
+  const descEl = document.getElementById('shortletDesc');
+  if (descEl && shortlet.description && shortlet.description !== 'undefined') descEl.textContent = shortlet.description;
+}
+
     function renderPropertiesEnhanced(properties) {
   const grid = document.getElementById('propertiesGrid');
   const sortedProperties = sortPropertiesForDisplay(properties);
+  updateShortletBand(properties);
 
   if (sortedProperties.length === 0) {
     grid.innerHTML = `
@@ -1178,8 +1200,9 @@ document.addEventListener('keydown', (e) => {
           <h3 class="text-xl font-bold text-white">${property.title}</h3>
           <span class="text-xs px-2 py-1 rounded-full ${
             property.type === 'hostel' ? 'bg-slate-500' :
+            property.type === 'shortlet' ? 'bg-teal-600' :
             property.type === 'land' ? 'bg-pink-500' : 'bg-amber-500'
-          } text-white">${property.type === 'hostel' ? 'Student housing' : (property.type || '').charAt(0).toUpperCase() + (property.type || '').slice(1)}</span>
+          } text-white">${property.type === 'hostel' ? 'Student housing' : property.type === 'shortlet' ? 'Shortlet (Airbnb)' : (property.type || '').charAt(0).toUpperCase() + (property.type || '').slice(1)}</span>
         </div>
         <div class="flex items-center text-gray-400 mb-3">
           <i class="fas fa-map-marker-alt mr-2"></i>
