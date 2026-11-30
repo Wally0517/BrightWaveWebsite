@@ -385,6 +385,7 @@
           <span class="inline-block bg-amber-500 text-slate-900 px-3 py-1 rounded-full text-xs font-bold tracking-wide uppercase mb-4">Shortlet (Airbnb) &middot; Coming soon</span>
           <h2 class="brand-display text-3xl md:text-4xl font-semibold mb-4">BrightWave Shortlet, <span class="gradient-text">Lekki</span></h2>
           <p id="shortletPrice" class="hidden text-xl font-bold text-[var(--bw-accent)] mb-3"></p>
+          <p id="shortletFees" class="hidden text-sm text-slate-200 mb-3"></p>
           <p id="shortletDesc" class="text-slate-300 leading-7 max-w-xl">A 4-bedroom home with a private pool in Lekki Avana Phase 2, Sangotedo, Lagos. Made for family stays and group getaways, booked by the night. Opening dates will be announced here.</p>
           <a id="shortletNotify" href="https://wa.me/2348037669462?text=Hello%20BrightWave%2C%20please%20notify%20me%20when%20the%20Lekki%20shortlet%20opens." target="_blank" rel="noopener" class="brand-button-secondary mt-6 inline-flex">
             <i class="fab fa-whatsapp text-lg"></i>
@@ -1157,6 +1158,15 @@ document.addEventListener('keydown', (e) => {
   if (shortlet.price) {
     priceEl.textContent = 'From \u20A6' + Number(shortlet.price).toLocaleString() + ' ' + (shortlet.price_type || 'per night').replace(/_/g, ' ');
     priceEl.classList.remove('hidden');
+  }
+  const fees = shortlet.shortlet_fees || {};
+  const feesEl = document.getElementById('shortletFees');
+  const feeParts = [];
+  if (fees.cleaning_fee > 0) feeParts.push('Cleaning fee ₦' + Number(fees.cleaning_fee).toLocaleString() + ' per stay');
+  if (fees.caution_deposit > 0) feeParts.push('Refundable caution deposit ₦' + Number(fees.caution_deposit).toLocaleString());
+  if (feesEl && shortlet.price && feeParts.length) {
+    feesEl.textContent = feeParts.join('. ') + '. No hidden charges.';
+    feesEl.classList.remove('hidden');
   }
   const descEl = document.getElementById('shortletDesc');
   if (descEl && shortlet.description && shortlet.description !== 'undefined') descEl.textContent = shortlet.description;

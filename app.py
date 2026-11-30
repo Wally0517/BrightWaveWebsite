@@ -356,6 +356,47 @@ class PaymentRecord(db.Model):
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
 
+class ShortletBooking(db.Model):
+    """One stay at a shortlet (Airbnb-style) property. Money counts as revenue when received."""
+    __tablename__ = 'shortlet_booking'
+    id = db.Column(db.Integer, primary_key=True)
+    property_id = db.Column(db.Integer, db.ForeignKey('property.id'), nullable=False)
+    guest_name = db.Column(db.String(120), nullable=False)
+    guest_phone = db.Column(db.String(40), nullable=True)
+    guests_count = db.Column(db.Integer, nullable=True)
+    source = db.Column(db.String(30), default='direct')  # direct / airbnb / booking / other
+    check_in = db.Column(db.Date, nullable=False)
+    check_out = db.Column(db.Date, nullable=False)
+    nightly_rate = db.Column(db.Float, nullable=True)
+    gross_amount = db.Column(db.Float, nullable=False, default=0)   # total charged to the guest
+    platform_fee = db.Column(db.Float, nullable=False, default=0)   # what Airbnb etc. keeps
+    amount_received = db.Column(db.Float, nullable=False, default=0)  # money that reached the company
+    received_on = db.Column(db.Date, nullable=True)
+    cleaning_fee = db.Column(db.Float, nullable=False, default=0)    # part of gross_amount
+    caution_amount = db.Column(db.Float, nullable=False, default=0)  # refundable deposit, never revenue while held
+    caution_status = db.Column(db.String(20), default='none')        # none / held / refunded
+    caution_kept = db.Column(db.Float, nullable=False, default=0)    # kept for damage; counts as income
+    agent_name = db.Column(db.String(120), nullable=True)            # who brought the guest, if anyone
+    agent_commission = db.Column(db.Float, nullable=False, default=0)
+    agent_paid = db.Column(db.Boolean, default=False)
+    status = db.Column(db.String(20), default='confirmed')  # enquiry / confirmed / checked_in / completed / cancelled
+    notes = db.Column(db.Text, nullable=True)
+    recorded_by = db.Column(db.String(80), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class ShortletSettings(db.Model):
+    """House rules for shortlet money (one row). Defaults follow Lagos market practice, Nov 2026."""
+    __tablename__ = 'shortlet_settings'
+    id = db.Column(db.Integer, primary_key=True)
+    caution_deposit = db.Column(db.Float, nullable=False, default=150000)
+    cleaning_fee = db.Column(db.Float, nullable=False, default=20000)
+    agent_commission_pct = db.Column(db.Float, nullable=False, default=10)
+    airbnb_fee_pct = db.Column(db.Float, nullable=False, default=15.5)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class Employee(db.Model):
     """Payroll staff roster. A staff member does NOT need a login account.
     When user_id is set the row is linked to an Admin (commission tracking + salary sync)."""
@@ -2311,6 +2352,10 @@ def get_properties():
                 'featured': prop.featured,
                 'created_at': prop.created_at.isoformat()
             }
+            if prop.property_type == 'shortlet':
+                # Guests see the same fees the portal uses, so there are no surprises at booking
+                _sl_cfg = _shortlet_settings()
+                formatted_prop['shortlet_fees'] = {'cleaning_fee': _sl_cfg.cleaning_fee, 'caution_deposit': _sl_cfg.caution_deposit}
             formatted_properties.append(formatted_prop)
         
         return jsonify(formatted_properties)
@@ -2614,6 +2659,29 @@ def admin_stats():
         total_revenue = _rev_q()
         caution_held = _rev_q(caution_only=True)
 
+        # Shortlet (Airbnb) income: money received for stays, counted on the day it arrived
+        def _shortlet_income(start=None, end=None):
+            if filter_prop and filter_prop.property_type != 'shortlet':
+                return 0
+            q = db.session.query(sqlfunc.sum(ShortletBooking.amount_received + ShortletBooking.caution_kept))
+            if filter_prop_id:
+                q = q.filter(ShortletBooking.property_id == filter_prop_id)
+            if start:
+                q = q.filter(ShortletBooking.received_on >= start)
+            if end:
+                q = q.filter(ShortletBooking.received_on <= end)
+            return q.scalar() or 0
+
+        shortlet_revenue = _shortlet_income()
+        shortlet_monthly_revenue = _shortlet_income(month_start)
+        monthly_revenue += shortlet_monthly_revenue
+        total_revenue += shortlet_revenue
+        if not filter_prop or filter_prop.property_type == 'shortlet':
+            _sl_caution = db.session.query(sqlfunc.sum(ShortletBooking.caution_amount)).filter(ShortletBooking.caution_status == 'held')
+            if filter_prop_id:
+                _sl_caution = _sl_caution.filter(ShortletBooking.property_id == filter_prop_id)
+            caution_held += _sl_caution.scalar() or 0
+
         # --- Capital/expense stats (filterable by property_id) ---
         def _exp_q(approval=None, extra_filters=None):
             q = db.session.query(sqlfunc.sum(ProjectExpense.amount))
@@ -2647,7 +2715,7 @@ def admin_stats():
             _yr, _mo_n = _idx // 12, _idx % 12 + 1
             _ms = date_type(_yr, _mo_n, 1)
             _me = date_type(_yr, _mo_n, _mrange(_yr, _mo_n)[1])
-            _rev = _rev_q([PaymentRecord.payment_date >= _ms, PaymentRecord.payment_date <= _me])
+            _rev = _rev_q([PaymentRecord.payment_date >= _ms, PaymentRecord.payment_date <= _me]) + _shortlet_income(_ms, _me)
             _cap = _exp_q('approved', extra_filters=[ProjectExpense.expense_date >= _ms, ProjectExpense.expense_date <= _me])
             monthly_trend.append({'month': _ms.strftime("%b '%y"), 'revenue': float(_rev), 'capital': float(_cap)})
 
@@ -2663,7 +2731,7 @@ def admin_stats():
         for _yr in range(_start_yr, now.year + 1):
             _ys = date_type(_yr, 1, 1)
             _ye = date_type(_yr, 12, 31)
-            _yrev = _rev_q([PaymentRecord.payment_date >= _ys, PaymentRecord.payment_date <= _ye])
+            _yrev = _rev_q([PaymentRecord.payment_date >= _ys, PaymentRecord.payment_date <= _ye]) + _shortlet_income(_ys, _ye)
             _ycap = _exp_q('approved', extra_filters=[ProjectExpense.expense_date >= _ys, ProjectExpense.expense_date <= _ye])
             yearly_trend.append({'year': str(_yr), 'revenue': float(_yrev), 'capital': float(_ycap)})
 
@@ -2702,6 +2770,8 @@ def admin_stats():
             'occupied_units': occupied_units,
             'monthly_revenue': float(monthly_revenue),
             'total_revenue': float(total_revenue),
+            'shortlet_revenue': float(shortlet_revenue),
+            'shortlet_monthly_revenue': float(shortlet_monthly_revenue),
             'caution_held': float(caution_held),
             'caution_fee': CAUTION_FEE_NGN,
             'monthly_capital_spent': float(monthly_capital_spent),
@@ -2762,7 +2832,7 @@ def admin_stats():
         # property/unit counts, occupancy, and their leads. Closes the leak at the
         # API layer, not just by hiding UI.
         if not admin_has_any_role(admin, 'CEO', 'MANAGER', 'ACCOUNTANT'):
-            for k in ('monthly_revenue', 'total_revenue', 'caution_held',
+            for k in ('monthly_revenue', 'total_revenue', 'shortlet_revenue', 'shortlet_monthly_revenue', 'caution_held',
                       'monthly_capital_spent', 'total_capital_spent', 'approved_capital_spent',
                       'pending_capital_spent', 'rejected_capital_spent', 'total_capital_budget',
                       'capital_budget_remaining', 'monthly_trend', 'yearly_trend'):
@@ -5273,6 +5343,241 @@ def admin_my_commission():
 
 
 # ---- Staff roster ----
+# ===== SHORTLET (AIRBNB) BOOKINGS =====
+SHORTLET_STATUSES = ('enquiry', 'confirmed', 'checked_in', 'completed', 'cancelled')
+SHORTLET_SOURCES = ('direct', 'airbnb', 'booking', 'other')
+SHORTLET_HOLDING_STATUSES = ('confirmed', 'checked_in', 'completed')  # these block the calendar
+
+
+def _shortlet_date(value):
+    try:
+        return datetime.strptime(str(value or '')[:10], '%Y-%m-%d').date()
+    except ValueError:
+        return None
+
+
+def _shortlet_money(value):
+    try:
+        return max(float(value), 0.0) if value not in (None, '') else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _shortlet_settings():
+    row = ShortletSettings.query.get(1)
+    if not row:
+        row = ShortletSettings(id=1, caution_deposit=150000, cleaning_fee=20000, agent_commission_pct=10, airbnb_fee_pct=15.5)
+        db.session.add(row)
+        db.session.commit()
+    return row
+
+
+def _shortlet_row(b, titles):
+    nights = max((b.check_out - b.check_in).days, 0)
+    net = (b.gross_amount or 0) - (b.platform_fee or 0)
+    return {
+        'cleaning_fee': b.cleaning_fee or 0, 'caution_amount': b.caution_amount or 0,
+        'caution_status': b.caution_status or 'none', 'caution_kept': b.caution_kept or 0,
+        'agent_name': b.agent_name, 'agent_commission': b.agent_commission or 0, 'agent_paid': bool(b.agent_paid),
+        'company_gain': net - (b.agent_commission or 0),
+        'id': b.id, 'property_id': b.property_id, 'property_title': titles.get(b.property_id, 'Shortlet'),
+        'guest_name': b.guest_name, 'guest_phone': b.guest_phone, 'guests_count': b.guests_count,
+        'source': b.source or 'direct', 'check_in': b.check_in.isoformat(), 'check_out': b.check_out.isoformat(),
+        'nights': nights, 'nightly_rate': b.nightly_rate, 'gross_amount': b.gross_amount or 0,
+        'platform_fee': b.platform_fee or 0, 'net_amount': net, 'amount_received': b.amount_received or 0,
+        'balance': max(net - (b.amount_received or 0), 0) if b.status in SHORTLET_HOLDING_STATUSES else 0,
+        'received_on': b.received_on.isoformat() if b.received_on else None,
+        'status': b.status or 'confirmed', 'notes': b.notes, 'recorded_by': b.recorded_by,
+    }
+
+
+def _shortlet_apply(b, data):
+    """Validate the form and copy it onto the booking. Returns an error message or None."""
+    prop = Property.query.get(data.get('property_id') or 0)
+    if not prop or prop.property_type != 'shortlet':
+        return 'Choose a shortlet property'
+    guest = (data.get('guest_name') or '').strip()
+    if not guest:
+        return 'Enter the guest name'
+    check_in, check_out = _shortlet_date(data.get('check_in')), _shortlet_date(data.get('check_out'))
+    if not check_in or not check_out:
+        return 'Enter the check-in and check-out dates'
+    if check_out <= check_in:
+        return 'Check-out must be after check-in'
+    status = data.get('status') if data.get('status') in SHORTLET_STATUSES else 'confirmed'
+    if status in SHORTLET_HOLDING_STATUSES:
+        clash = ShortletBooking.query.filter(
+            ShortletBooking.property_id == prop.id,
+            ShortletBooking.status.in_(SHORTLET_HOLDING_STATUSES),
+            ShortletBooking.check_in < check_out,
+            ShortletBooking.check_out > check_in,
+        )
+        if b.id:
+            clash = clash.filter(ShortletBooking.id != b.id)
+        clash = clash.first()
+        if clash:
+            return 'Those dates are already taken by %s (%s to %s)' % (
+                clash.guest_name, clash.check_in.strftime('%d %b %Y'), clash.check_out.strftime('%d %b %Y'))
+    nights = (check_out - check_in).days
+    rate = _shortlet_money(data.get('nightly_rate')) or (prop.price or 0)
+    cleaning = _shortlet_money(data.get('cleaning_fee'))
+    gross = _shortlet_money(data.get('gross_amount')) or (rate * nights + cleaning)
+    received = _shortlet_money(data.get('amount_received'))
+    b.property_id = prop.id
+    b.guest_name = guest[:120]
+    b.guest_phone = (data.get('guest_phone') or '').strip()[:40] or None
+    try:
+        b.guests_count = int(data.get('guests_count')) if data.get('guests_count') not in (None, '') else None
+    except (TypeError, ValueError):
+        b.guests_count = None
+    b.source = data.get('source') if data.get('source') in SHORTLET_SOURCES else 'direct'
+    b.check_in, b.check_out = check_in, check_out
+    b.nightly_rate = rate
+    b.gross_amount = gross
+    b.platform_fee = min(_shortlet_money(data.get('platform_fee')), gross)
+    b.amount_received = received
+    b.received_on = _shortlet_date(data.get('received_on')) or ((datetime.utcnow() + timedelta(hours=1)).date() if received > 0 else None)
+    b.status = status
+    b.notes = (data.get('notes') or '').strip() or None
+    b.cleaning_fee = min(cleaning, gross)
+    b.caution_amount = _shortlet_money(data.get('caution_amount'))
+    caution_status = data.get('caution_status') if data.get('caution_status') in ('none', 'held', 'refunded') else 'none'
+    b.caution_status = caution_status if b.caution_amount > 0 else 'none'
+    b.caution_kept = min(_shortlet_money(data.get('caution_kept')), b.caution_amount) if b.caution_status == 'refunded' else 0
+    b.agent_name = (data.get('agent_name') or '').strip()[:120] or None
+    b.agent_commission = min(_shortlet_money(data.get('agent_commission')), gross) if b.agent_name else 0
+    b.agent_paid = bool(data.get('agent_paid')) and b.agent_commission > 0
+    return None
+
+
+@app.route('/admin/api/shortlet', methods=['GET'])
+@login_required
+@payroll_required
+def admin_shortlet_overview():
+    try:
+        from calendar import monthrange
+        actor = get_current_admin()
+        settings = _shortlet_settings()
+        props = Property.query.filter_by(property_type='shortlet').order_by(Property.created_at.asc()).all()
+        titles = {p.id: p.title for p in props}
+        bookings = ShortletBooking.query.order_by(ShortletBooking.check_in.desc(), ShortletBooking.id.desc()).all()
+        today = (datetime.utcnow() + timedelta(hours=1)).date()
+        m_start = date_type(today.year, today.month, 1)
+        m_days = monthrange(today.year, today.month)[1]
+        m_end_excl = m_start + timedelta(days=m_days)
+        y_start = date_type(today.year, 1, 1)
+        income_month = income_year = income_all = outstanding = 0.0
+        gain_year = gain_all = caution_held = commission_owed = 0.0
+        nights_month = upcoming = 0
+        for b in bookings:
+            got = (b.amount_received or 0) + (b.caution_kept or 0)
+            commission = (b.agent_commission or 0) if b.status != 'cancelled' else 0
+            gain_all += got - commission
+            if b.received_on and b.received_on >= y_start:
+                gain_year += got - commission
+            if b.caution_status == 'held':
+                caution_held += b.caution_amount or 0
+            if commission and not b.agent_paid:
+                commission_owed += commission
+            income_all += got
+            if b.received_on and b.received_on >= y_start:
+                income_year += got
+            if b.received_on and b.received_on >= m_start:
+                income_month += got
+            if b.status in SHORTLET_HOLDING_STATUSES:
+                overlap = (min(b.check_out, m_end_excl) - max(b.check_in, m_start)).days
+                nights_month += max(overlap, 0)
+                outstanding += max((b.gross_amount or 0) - (b.platform_fee or 0) - (b.amount_received or 0), 0)
+            if b.status == 'confirmed' and b.check_in >= today:
+                upcoming += 1
+        capacity = m_days * len(props)
+        return jsonify({
+            'success': True,
+            'can_delete': admin_has_any_role(actor, 'CEO'),
+            'can_edit_settings': admin_has_any_role(actor, 'CEO'),
+            'settings': {'caution_deposit': settings.caution_deposit, 'cleaning_fee': settings.cleaning_fee,
+                         'agent_commission_pct': settings.agent_commission_pct, 'airbnb_fee_pct': settings.airbnb_fee_pct},
+            'properties': [{'id': p.id, 'title': p.title, 'location': p.location, 'price': p.price,
+                            'price_type': p.price_type, 'construction_status': p.construction_status} for p in props],
+            'bookings': [_shortlet_row(b, titles) for b in bookings],
+            'summary': {
+                'month_label': today.strftime('%B %Y'), 'year': today.year,
+                'income_month': income_month, 'income_year': income_year, 'income_all': income_all,
+                'nights_month': nights_month, 'occupancy_month': round(nights_month * 100.0 / capacity) if capacity else 0,
+                'upcoming': upcoming, 'outstanding': outstanding,
+                'gain_year': gain_year, 'gain_all': gain_all, 'caution_held': caution_held, 'commission_owed': commission_owed,
+            },
+        })
+    except Exception as e:
+        logger.error(f"Shortlet overview error: {e}")
+        return jsonify({"success": False, "message": "Could not load shortlet bookings"}), 500
+
+
+@app.route('/admin/api/shortlet/settings', methods=['PUT'])
+@login_required
+@payroll_required
+def admin_shortlet_settings():
+    try:
+        if not admin_has_any_role(get_current_admin(), 'CEO'):
+            return jsonify({"success": False, "message": "Only the CEO can change shortlet fees"}), 403
+        data = request.get_json() or {}
+        settings = _shortlet_settings()
+        settings.caution_deposit = _shortlet_money(data.get('caution_deposit'))
+        settings.cleaning_fee = _shortlet_money(data.get('cleaning_fee'))
+        settings.agent_commission_pct = min(_shortlet_money(data.get('agent_commission_pct')), 100)
+        settings.airbnb_fee_pct = min(_shortlet_money(data.get('airbnb_fee_pct')), 100)
+        db.session.commit()
+        return jsonify({"success": True, "message": "Shortlet fees saved. New bookings will use them."})
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"Shortlet settings error: {e}")
+        return jsonify({"success": False, "message": "Could not save the fees"}), 500
+
+
+@app.route('/admin/api/shortlet/bookings', methods=['POST'])
+@login_required
+@payroll_required
+def admin_shortlet_booking_create():
+    try:
+        booking = ShortletBooking(recorded_by=_actor_name(get_current_admin()))
+        error = _shortlet_apply(booking, request.get_json() or {})
+        if error:
+            return jsonify({"success": False, "message": error}), 400
+        db.session.add(booking)
+        db.session.commit()
+        return jsonify({"success": True, "message": "Booking saved", "id": booking.id})
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"Shortlet booking create error: {e}")
+        return jsonify({"success": False, "message": "Could not save the booking"}), 500
+
+
+@app.route('/admin/api/shortlet/bookings/<int:booking_id>', methods=['PUT', 'DELETE'])
+@login_required
+@payroll_required
+def admin_shortlet_booking_detail(booking_id):
+    try:
+        booking = ShortletBooking.query.get(booking_id)
+        if not booking:
+            return jsonify({"success": False, "message": "Booking not found"}), 404
+        if request.method == 'DELETE':
+            if not admin_has_any_role(get_current_admin(), 'CEO'):
+                return jsonify({"success": False, "message": "Only the CEO can delete a booking. Mark it cancelled instead."}), 403
+            db.session.delete(booking)
+            db.session.commit()
+            return jsonify({"success": True, "message": "Booking deleted"})
+        error = _shortlet_apply(booking, request.get_json() or {})
+        if error:
+            db.session.rollback()
+            return jsonify({"success": False, "message": error}), 400
+        db.session.commit()
+        return jsonify({"success": True, "message": "Booking updated"})
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"Shortlet booking update error: {e}")
+        return jsonify({"success": False, "message": "Could not save the booking"}), 500
+
+
 @app.route('/admin/api/payroll/staff', methods=['GET', 'POST'])
 @login_required
 @payroll_required
@@ -8035,6 +8340,364 @@ SIGNUP_TEMPLATE = """
 # ---- Shared Payroll panel (CEO dashboard + Manager/Accountant portals) ----
 # Rendered inside both dashboard templates. Pure HTML/JS: no Jinja tags, no backslashes
 # (these strings are embedded in non-raw triple-quoted template strings).
+SHORTLET_PANEL_HTML = """
+<div class="flex items-start justify-between gap-4 mb-4 flex-wrap">
+    <div>
+        <h2 class="text-xl font-semibold text-white">Shortlet (Airbnb)</h2>
+        <p class="text-xs text-gray-400 mt-1 max-w-2xl">Every stay at our shortlet homes: who is coming, which nights are taken, and the money received. Money received here is added to company revenue on the day it arrives.</p>
+    </div>
+    <div class="flex gap-2">
+        <button onclick="slOpenModal()" class="bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium py-2 px-4 rounded-lg inline-flex items-center gap-2"><i class="fas fa-plus"></i>Add booking</button>
+        <button onclick="loadShortlet()" class="bg-slate-600 hover:bg-slate-700 text-white text-sm font-medium py-2 px-3 rounded-lg" title="Refresh"><i class="fas fa-sync-alt"></i></button>
+    </div>
+</div>
+
+<div id="slHomes" class="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4"></div>
+
+<div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
+    <div class="bg-gray-800 border border-gray-700 rounded-xl p-4 min-w-0">
+        <p class="text-[11px] text-gray-400 uppercase tracking-wide truncate">Received this month</p>
+        <p id="slTileMonth" class="text-xl font-bold text-emerald-300 mt-1 truncate">-</p>
+        <p id="slTileMonthSub" class="text-[11px] text-gray-500 mt-0.5 truncate">&nbsp;</p>
+    </div>
+    <div class="bg-gray-800 border border-gray-700 rounded-xl p-4 min-w-0">
+        <p class="text-[11px] text-gray-400 uppercase tracking-wide truncate">Company gain this year</p>
+        <p id="slTileYear" class="text-xl font-bold text-white mt-1 truncate">-</p>
+        <p id="slTileYearSub" class="text-[11px] text-gray-500 mt-0.5 truncate">&nbsp;</p>
+    </div>
+    <div class="bg-gray-800 border border-gray-700 rounded-xl p-4 min-w-0">
+        <p class="text-[11px] text-gray-400 uppercase tracking-wide truncate">Nights booked this month</p>
+        <p id="slTileNights" class="text-xl font-bold text-white mt-1 truncate">-</p>
+        <p id="slTileNightsSub" class="text-[11px] text-gray-500 mt-0.5 truncate">&nbsp;</p>
+    </div>
+    <div class="bg-gray-800 border border-gray-700 rounded-xl p-4 min-w-0">
+        <p class="text-[11px] text-gray-400 uppercase tracking-wide truncate">Upcoming stays</p>
+        <p id="slTileUpcoming" class="text-xl font-bold text-white mt-1 truncate">-</p>
+        <p id="slTileUpcomingSub" class="text-[11px] text-gray-500 mt-0.5 truncate">&nbsp;</p>
+    </div>
+</div>
+
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-5">
+    <div class="bg-gray-800 border border-gray-700 rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+        <div class="min-w-0"><p class="text-xs font-semibold text-white">Caution deposits held</p><p class="text-[11px] text-gray-500">Guest money to refund after checkout. Not income.</p></div>
+        <p id="slHeldCaution" class="text-sm font-bold text-amber-200 flex-shrink-0">-</p>
+    </div>
+    <div class="bg-gray-800 border border-gray-700 rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+        <div class="min-w-0"><p class="text-xs font-semibold text-white">Agent commission owed</p><p class="text-[11px] text-gray-500">For guests an agent brought, not yet paid out.</p></div>
+        <p id="slOwedCommission" class="text-sm font-bold text-amber-200 flex-shrink-0">-</p>
+    </div>
+</div>
+
+<div class="bg-gray-800 border border-gray-700 rounded-xl p-4 mb-5">
+    <div class="flex items-start justify-between gap-3 flex-wrap mb-3">
+        <div>
+            <h3 class="text-sm font-semibold text-white">Fees and rules</h3>
+            <p class="text-[11px] text-gray-500 mt-0.5">Every new booking starts from these figures. You can still change them on a single booking.</p>
+        </div>
+        <button id="slSettingsSave" onclick="slSaveSettings()" class="hidden bg-slate-600 hover:bg-slate-700 text-white text-xs font-medium py-1.5 px-3 rounded-lg">Save fees</button>
+    </div>
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div><label class="block text-[11px] text-gray-400 mb-1">Caution deposit (NGN, refundable)</label><input id="slSetCaution" type="number" min="0" step="5000" disabled class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+        <div><label class="block text-[11px] text-gray-400 mb-1">Cleaning fee per stay (NGN)</label><input id="slSetCleaning" type="number" min="0" step="1000" disabled class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+        <div><label class="block text-[11px] text-gray-400 mb-1">Agent commission (% of room charge)</label><input id="slSetAgentPct" type="number" min="0" max="100" step="0.5" disabled class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+        <div><label class="block text-[11px] text-gray-400 mb-1">Airbnb host fee (%)</label><input id="slSetAirbnbPct" type="number" min="0" max="100" step="0.1" disabled class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+    </div>
+    <p class="text-[11px] text-gray-500 mt-3">The nightly rate is set on the home itself under Properties. Agent commission is worked out on the nights only, not on the cleaning fee or the caution deposit.</p>
+</div>
+
+<div class="bg-gray-800 border border-gray-700 rounded-xl p-4">
+    <div class="flex items-center justify-between gap-3 mb-3 flex-wrap">
+        <h3 class="text-sm font-semibold text-white">Bookings</h3>
+        <select id="slStatusFilter" onchange="slRender()" class="bg-gray-700 border border-gray-600 text-xs rounded-lg px-3 py-1.5 text-white">
+            <option value="">All bookings</option>
+            <option value="upcoming">Upcoming</option>
+            <option value="enquiry">Enquiries</option>
+            <option value="confirmed">Confirmed</option>
+            <option value="checked_in">Checked in</option>
+            <option value="completed">Completed</option>
+            <option value="cancelled">Cancelled</option>
+        </select>
+    </div>
+    <div id="slBookingList" data-bw-search class="space-y-2"><p class="text-sm text-gray-400 py-6 text-center">Loading...</p></div>
+</div>
+
+<div id="slModal" class="hidden fixed inset-0 bg-black/70 z-[70] items-center justify-center p-3" style="display:none;">
+    <div class="bg-gray-800 border border-gray-700 rounded-xl p-5 max-w-lg w-full max-h-[92vh] overflow-y-auto">
+        <h3 id="slModalTitle" class="text-lg font-semibold text-white mb-1">Add booking</h3>
+        <p class="text-xs text-gray-400 mb-4">Record a stay from Airbnb, Booking.com or a guest who booked with us directly.</p>
+        <input type="hidden" id="slId">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div class="sm:col-span-2"><label class="block text-xs text-gray-400 mb-1">Home *</label><select id="slProperty" onchange="slRecalc(true)" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></select></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Guest name *</label><input id="slGuest" type="text" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Guest phone</label><input id="slPhone" type="tel" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Check-in *</label><input id="slIn" type="date" onchange="slRecalc(true)" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Check-out *</label><input id="slOut" type="date" onchange="slRecalc(true)" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Booked through</label><select id="slSource" onchange="slRecalc(true)" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"><option value="direct">Direct (WhatsApp, call, website)</option><option value="airbnb">Airbnb</option><option value="booking">Booking.com</option><option value="other">Other</option></select></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Number of guests</label><input id="slGuests" type="number" min="1" step="1" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Rate per night (NGN)</label><input id="slRate" type="number" min="0" step="1000" oninput="slRecalc(true)" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Cleaning fee (NGN)</label><input id="slCleaning" type="number" min="0" step="1000" oninput="slRecalc(true)" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+            <div class="sm:col-span-2"><label class="block text-xs text-gray-400 mb-1">Total charged to guest, without the caution deposit (NGN)</label><input id="slGross" type="number" min="0" step="1000" oninput="slRecalc(false)" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Platform fee (NGN)</label><input id="slFee" type="number" min="0" step="500" oninput="slRecalc(false)" placeholder="What Airbnb keeps, if any" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Status</label><select id="slStatus" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"><option value="enquiry">Enquiry (dates not held)</option><option value="confirmed">Confirmed</option><option value="checked_in">Checked in</option><option value="completed">Completed</option><option value="cancelled">Cancelled</option></select></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Amount received so far (NGN)</label><input id="slReceived" type="number" min="0" step="1000" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Date received</label><input id="slReceivedOn" type="date" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+            <div class="sm:col-span-2 border-t border-gray-700 pt-3 mt-1"><p class="text-xs font-semibold text-white">Caution deposit</p><p class="text-[11px] text-gray-500">Held for the guest and returned after checkout. It is never counted as income unless part is kept for damage.</p></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Caution deposit (NGN)</label><input id="slCaution" type="number" min="0" step="5000" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Deposit status</label><select id="slCautionStatus" onchange="slRecalc(false)" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"><option value="none">Not collected</option><option value="held">Collected, holding it</option><option value="refunded">Returned to guest</option></select></div>
+            <div id="slCautionKeptWrap" class="sm:col-span-2 hidden"><label class="block text-xs text-gray-400 mb-1">Amount kept for damage, if any (NGN)</label><input id="slCautionKept" type="number" min="0" step="1000" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+            <div class="sm:col-span-2 border-t border-gray-700 pt-3 mt-1"><p class="text-xs font-semibold text-white">Agent</p><p class="text-[11px] text-gray-500">Only fill this in when an agent brought the guest. Leave the name empty for no commission.</p></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Agent name</label><input id="slAgent" type="text" oninput="slRecalc(true)" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+            <div><label class="block text-xs text-gray-400 mb-1">Agent commission (NGN)</label><input id="slAgentFee" type="number" min="0" step="500" oninput="slRecalc(false)" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+            <div class="sm:col-span-2"><label class="inline-flex items-center gap-2 text-xs text-gray-300"><input id="slAgentPaid" type="checkbox"> Commission has been paid to the agent</label></div>
+            <div class="sm:col-span-2"><label class="block text-xs text-gray-400 mb-1">Notes</label><textarea id="slNotes" rows="2" placeholder="e.g. Family of five, late check-in, paid by transfer" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></textarea></div>
+        </div>
+        <p id="slCalc" class="text-xs text-amber-200 mt-3">&nbsp;</p>
+        <p class="text-[11px] text-gray-500 mt-1">If a booking is cancelled and you refund the guest, set the amount received to 0.</p>
+        <p id="slMsg" class="text-sm mt-2 hidden"></p>
+        <div class="flex justify-end gap-2 mt-4">
+            <button onclick="slCloseModal()" class="bg-gray-700 hover:bg-gray-600 text-white text-sm font-medium py-2 px-4 rounded-lg">Cancel</button>
+            <button onclick="slSave()" class="bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium py-2 px-4 rounded-lg">Save booking</button>
+        </div>
+    </div>
+</div>
+"""
+
+SHORTLET_PANEL_JS = """
+        // ===== SHORTLET PANEL (shared: CEO / Manager / Accountant) =====
+        let _slData = { properties: [], bookings: [], summary: {}, can_delete: false };
+        const SL_STATUS = {
+            enquiry: ['Enquiry', 'bg-gray-700 text-gray-200'],
+            confirmed: ['Confirmed', 'bg-blue-900/60 text-blue-200'],
+            checked_in: ['Checked in', 'bg-amber-900/60 text-amber-200'],
+            completed: ['Completed', 'bg-emerald-900/60 text-emerald-200'],
+            cancelled: ['Cancelled', 'bg-red-900/50 text-red-200']
+        };
+        const SL_SOURCE = { direct: 'Direct', airbnb: 'Airbnb', booking: 'Booking.com', other: 'Other' };
+        const slNaira = v => String.fromCharCode(8358) + Number(v || 0).toLocaleString('en-NG', { maximumFractionDigits: 0 });
+        const slEsc = v => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        const slDay = d => d ? new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+        const slToday = () => new Date(Date.now() + 60 * 60 * 1000).toISOString().slice(0, 10);
+
+        async function slFetch(url, options) {
+            const opts = options || {};
+            const headers = new Headers(opts.headers || {});
+            if (typeof adminCsrfToken !== 'undefined' && adminCsrfToken && opts.method && opts.method !== 'GET') headers.set('X-CSRF-Token', adminCsrfToken);
+            const response = await fetch(url, Object.assign({ credentials: 'include' }, opts, { headers: headers }));
+            const body = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(body.message || 'Request failed');
+            return body;
+        }
+
+        async function loadShortlet() {
+            const list = document.getElementById('slBookingList');
+            if (!list) return;
+            try {
+                _slData = await slFetch('/admin/api/shortlet');
+                slRender();
+            } catch (e) {
+                list.innerHTML = '<p class="text-sm text-red-300 py-6 text-center">' + slEsc(e.message || 'Could not load shortlet bookings') + '</p>';
+            }
+        }
+
+        function slRender() {
+            const d = _slData || {}, s = d.summary || {}, homes = d.properties || [], all = d.bookings || [];
+            const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+            set('slTileMonth', slNaira(s.income_month));
+            set('slTileMonthSub', s.month_label || '');
+            set('slTileYear', slNaira(s.gain_year));
+            set('slTileYearSub', 'After agent commission. All time: ' + slNaira(s.gain_all));
+            set('slHeldCaution', slNaira(s.caution_held));
+            set('slOwedCommission', slNaira(s.commission_owed));
+            const cfg = d.settings || {};
+            [['slSetCaution', cfg.caution_deposit], ['slSetCleaning', cfg.cleaning_fee], ['slSetAgentPct', cfg.agent_commission_pct], ['slSetAirbnbPct', cfg.airbnb_fee_pct]].forEach(pair => {
+                const el = document.getElementById(pair[0]);
+                if (!el) return;
+                if (document.activeElement !== el) el.value = pair[1] == null ? '' : pair[1];
+                el.disabled = !d.can_edit_settings;
+            });
+            const saveBtn = document.getElementById('slSettingsSave');
+            if (saveBtn) saveBtn.classList.toggle('hidden', !d.can_edit_settings);
+            set('slTileNights', String(s.nights_month || 0));
+            set('slTileNightsSub', homes.length ? (s.occupancy_month || 0) + '% of the month filled' : 'No home listed yet');
+            set('slTileUpcoming', String(s.upcoming || 0));
+            set('slTileUpcomingSub', s.outstanding > 0 ? slNaira(s.outstanding) + ' still to collect' : 'Nothing outstanding');
+
+            const homesEl = document.getElementById('slHomes');
+            if (homesEl) {
+                homesEl.innerHTML = homes.length ? homes.map(h => `
+                    <div class="bg-gray-800 border border-gray-700 rounded-xl p-4 flex items-center justify-between gap-3">
+                        <div class="min-w-0">
+                            <p class="text-sm font-semibold text-white truncate">${slEsc(h.title)}</p>
+                            <p class="text-xs text-gray-400 truncate">${slEsc(h.location || '')}</p>
+                        </div>
+                        <div class="text-right flex-shrink-0">
+                            <p class="text-sm font-bold text-amber-200">${h.price ? slNaira(h.price) + ' ' + slEsc(h.price_type || 'per night') : 'No rate set'}</p>
+                            <p class="text-[11px] text-gray-500">${h.construction_status === 'completed' ? 'Open for stays' : 'Not open yet'}</p>
+                        </div>
+                    </div>`).join('') : `
+                    <div class="md:col-span-2 bg-gray-800 border border-dashed border-gray-600 rounded-xl p-4 text-sm text-gray-300">
+                        No shortlet home is listed yet. The CEO can add one under Properties and choose the type Shortlet (Airbnb). Its nightly rate is set there too.
+                    </div>`;
+            }
+
+            const filter = (document.getElementById('slStatusFilter') || {}).value || '';
+            const today = slToday();
+            const rows = all.filter(b => !filter || (filter === 'upcoming' ? (b.status === 'confirmed' && b.check_in >= today) : b.status === filter));
+            const list = document.getElementById('slBookingList');
+            if (!list) return;
+            if (!rows.length) {
+                list.innerHTML = '<p class="text-sm text-gray-400 py-8 text-center">' + (all.length ? 'No bookings match this filter.' : 'No bookings yet. When a guest books, tap Add booking and record the dates and the money.') + '</p>';
+                return;
+            }
+            list.innerHTML = rows.map(b => {
+                const st = SL_STATUS[b.status] || SL_STATUS.confirmed;
+                const money = b.status === 'cancelled'
+                    ? (b.amount_received > 0 ? slNaira(b.amount_received) + ' kept' : 'No money held')
+                    : slNaira(b.amount_received) + ' received of ' + slNaira(b.net_amount);
+                return `
+                <div class="bg-gray-900/40 border border-gray-700 rounded-lg p-3 flex flex-col sm:flex-row sm:items-center gap-3">
+                    <div class="min-w-0 flex-1">
+                        <div class="flex items-center gap-2 flex-wrap">
+                            <p class="text-sm font-semibold text-white">${slEsc(b.guest_name)}</p>
+                            <span class="text-[10px] px-2 py-0.5 rounded-full ${st[1]}">${st[0]}</span>
+                            <span class="text-[10px] px-2 py-0.5 rounded-full bg-gray-700 text-gray-300">${slEsc(SL_SOURCE[b.source] || 'Direct')}</span>
+                        </div>
+                        <p class="text-xs text-gray-300 mt-1">${slDay(b.check_in)} to ${slDay(b.check_out)} (${b.nights} ${b.nights === 1 ? 'night' : 'nights'})</p>
+                        <p class="text-[11px] text-gray-500 mt-0.5 truncate">${slEsc(b.property_title)}${b.guest_phone ? ' · ' + slEsc(b.guest_phone) : ''}${b.notes ? ' · ' + slEsc(b.notes) : ''}</p>
+                    </div>
+                    <div class="sm:text-right flex-shrink-0">
+                        <p class="text-sm font-semibold text-emerald-300">${money}</p>
+                        <p class="text-[11px] ${b.balance > 0 ? 'text-amber-300' : 'text-gray-500'}">${b.balance > 0 ? slNaira(b.balance) + ' still to collect' : (b.platform_fee > 0 ? 'Platform fee ' + slNaira(b.platform_fee) : 'Settled')}</p>
+                        ${b.caution_status === 'held' ? `<p class="text-[11px] text-amber-200">Holding ${slNaira(b.caution_amount)} caution</p>` : (b.caution_status === 'refunded' ? `<p class="text-[11px] text-gray-500">Caution returned${b.caution_kept > 0 ? ', kept ' + slNaira(b.caution_kept) : ''}</p>` : '')}
+                        ${b.agent_commission > 0 ? `<p class="text-[11px] ${b.agent_paid ? 'text-gray-500' : 'text-amber-200'}">Agent ${slEsc(b.agent_name || '')}: ${slNaira(b.agent_commission)} ${b.agent_paid ? 'paid' : 'owed'}</p>` : ''}
+                    </div>
+                    <div class="flex items-center gap-3 flex-shrink-0">
+                        <button onclick="slOpenModal(${b.id})" class="text-sky-300 hover:text-sky-200 text-xs">Edit</button>
+                        ${d.can_delete ? `<button onclick="slDelete(${b.id})" class="text-red-400 hover:text-red-300 text-xs">Delete</button>` : ''}
+                    </div>
+                </div>`;
+            }).join('');
+        }
+
+        function slOpenModal(bookingId) {
+            const homes = _slData.properties || [];
+            if (!homes.length) { alert('Add a shortlet home under Properties first (type: Shortlet (Airbnb)).'); return; }
+            const b = bookingId ? (_slData.bookings || []).find(x => x.id === bookingId) : null;
+            const val = (id, v) => { document.getElementById(id).value = v == null ? '' : v; };
+            document.getElementById('slProperty').innerHTML = homes.map(h => `<option value="${h.id}">${slEsc(h.title)}</option>`).join('');
+            document.getElementById('slModalTitle').textContent = b ? 'Edit booking' : 'Add booking';
+            val('slId', b ? b.id : '');
+            val('slProperty', b ? b.property_id : homes[0].id);
+            val('slGuest', b ? b.guest_name : '');
+            val('slPhone', b ? b.guest_phone : '');
+            val('slIn', b ? b.check_in : '');
+            val('slOut', b ? b.check_out : '');
+            val('slSource', b ? b.source : 'direct');
+            val('slGuests', b ? b.guests_count : '');
+            val('slRate', b ? b.nightly_rate : (homes[0].price || ''));
+            val('slGross', b ? b.gross_amount : '');
+            val('slFee', b && b.platform_fee ? b.platform_fee : '');
+            val('slStatus', b ? b.status : 'confirmed');
+            val('slReceived', b && b.amount_received ? b.amount_received : '');
+            val('slReceivedOn', b ? b.received_on : '');
+            val('slNotes', b ? b.notes : '');
+            const cfg = _slData.settings || {};
+            val('slCleaning', b ? (b.cleaning_fee || '') : (cfg.cleaning_fee || ''));
+            val('slCaution', b ? (b.caution_amount || '') : (cfg.caution_deposit || ''));
+            val('slCautionStatus', b ? b.caution_status : 'none');
+            val('slCautionKept', b && b.caution_kept ? b.caution_kept : '');
+            val('slAgent', b ? b.agent_name : '');
+            val('slAgentFee', b && b.agent_commission ? b.agent_commission : '');
+            document.getElementById('slAgentPaid').checked = !!(b && b.agent_paid);
+            window._slGrossAuto = !b;
+            window._slFeeAuto = !b;
+            window._slAgentAuto = !b;
+            const msg = document.getElementById('slMsg'); msg.classList.add('hidden'); msg.textContent = '';
+            slRecalc(false);
+            const m = document.getElementById('slModal'); m.classList.remove('hidden'); m.style.display = 'flex';
+        }
+
+        function slCloseModal() {
+            const m = document.getElementById('slModal'); m.classList.add('hidden'); m.style.display = 'none';
+        }
+
+        function slNights() {
+            const a = document.getElementById('slIn').value, b = document.getElementById('slOut').value;
+            if (!a || !b) return 0;
+            return Math.round((new Date(b + 'T00:00:00') - new Date(a + 'T00:00:00')) / 86400000);
+        }
+
+        function slRecalc(fromInputs) {
+            const nights = slNights();
+            const rateEl = document.getElementById('slRate'), grossEl = document.getElementById('slGross');
+            if (fromInputs && !document.getElementById('slId').value && !rateEl.value) {
+                const home = (_slData.properties || []).find(h => String(h.id) === document.getElementById('slProperty').value);
+                if (home && home.price) rateEl.value = home.price;
+            }
+            const cfg = _slData.settings || {};
+            const feeEl = document.getElementById('slFee'), agentFeeEl = document.getElementById('slAgentFee');
+            const cleaning = parseFloat(document.getElementById('slCleaning').value) || 0;
+            const room = nights > 0 ? nights * (parseFloat(rateEl.value) || 0) : 0;
+            if (document.activeElement === grossEl) window._slGrossAuto = false;
+            if (document.activeElement === feeEl) window._slFeeAuto = false;
+            if (document.activeElement === agentFeeEl) window._slAgentAuto = false;
+            if (window._slGrossAuto && room > 0) grossEl.value = room + cleaning;
+            const gross = parseFloat(grossEl.value) || 0;
+            if (window._slFeeAuto) feeEl.value = (document.getElementById('slSource').value === 'airbnb' && gross > 0) ? Math.round(gross * (cfg.airbnb_fee_pct || 0) / 100) : '';
+            const hasAgent = !!document.getElementById('slAgent').value.trim();
+            if (window._slAgentAuto) agentFeeEl.value = (hasAgent && room > 0) ? Math.round(room * (cfg.agent_commission_pct || 0) / 100) : '';
+            document.getElementById('slCautionKeptWrap').classList.toggle('hidden', document.getElementById('slCautionStatus').value !== 'refunded');
+            const fee = parseFloat(feeEl.value) || 0, agentFee = hasAgent ? (parseFloat(agentFeeEl.value) || 0) : 0;
+            const calc = document.getElementById('slCalc');
+            if (nights < 0 || (nights === 0 && document.getElementById('slOut').value)) calc.textContent = 'Check-out must be after check-in.';
+            else if (nights > 0) calc.textContent = nights + (nights === 1 ? ' night' : ' nights') + '. Guest pays ' + slNaira(gross) + '. Company keeps ' + slNaira(Math.max(gross - fee - agentFee, 0)) + ((fee > 0 || agentFee > 0) ? ' after ' + [fee > 0 ? 'platform fee ' + slNaira(fee) : '', agentFee > 0 ? 'agent commission ' + slNaira(agentFee) : ''].filter(Boolean).join(' and ') + '.' : '.');
+            else calc.textContent = 'Pick the dates to see the total.';
+        }
+
+        async function slSave() {
+            const g = id => document.getElementById(id).value;
+            const msg = document.getElementById('slMsg');
+            const show = (text, ok) => { msg.textContent = text; msg.className = 'text-sm mt-2 ' + (ok ? 'text-emerald-300' : 'text-red-300'); };
+            if (!g('slGuest').trim()) { show('Enter the guest name', false); return; }
+            if (!g('slIn') || !g('slOut')) { show('Enter the check-in and check-out dates', false); return; }
+            if (slNights() <= 0) { show('Check-out must be after check-in', false); return; }
+            const id = g('slId');
+            const payload = { property_id: parseInt(g('slProperty')), guest_name: g('slGuest'), guest_phone: g('slPhone'), check_in: g('slIn'), check_out: g('slOut'),
+                source: g('slSource'), guests_count: g('slGuests'), nightly_rate: g('slRate'), gross_amount: g('slGross'), platform_fee: g('slFee'),
+                status: g('slStatus'), amount_received: g('slReceived'), received_on: g('slReceivedOn'), notes: g('slNotes'),
+                cleaning_fee: g('slCleaning'), caution_amount: g('slCaution'), caution_status: g('slCautionStatus'), caution_kept: g('slCautionKept'),
+                agent_name: g('slAgent'), agent_commission: g('slAgentFee'), agent_paid: document.getElementById('slAgentPaid').checked };
+            show('Saving...', true);
+            try {
+                const res = await slFetch(id ? '/admin/api/shortlet/bookings/' + id : '/admin/api/shortlet/bookings', {
+                    method: id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+                slCloseModal();
+                if (window.bwToast) bwToast(res.message || 'Booking saved', 'success');
+                loadShortlet();
+            } catch (e) { show(e.message || 'Could not save the booking', false); }
+        }
+
+        async function slSaveSettings() {
+            const g = id => document.getElementById(id).value;
+            try {
+                const res = await slFetch('/admin/api/shortlet/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ caution_deposit: g('slSetCaution'), cleaning_fee: g('slSetCleaning'), agent_commission_pct: g('slSetAgentPct'), airbnb_fee_pct: g('slSetAirbnbPct') }) });
+                if (window.bwToast) bwToast(res.message || 'Fees saved', 'success');
+                loadShortlet();
+            } catch (e) { alert(e.message || 'Could not save the fees'); }
+        }
+
+        async function slDelete(bookingId) {
+            const b = (_slData.bookings || []).find(x => x.id === bookingId);
+            const ok = await bwConfirm('Delete the booking for ' + (b ? b.guest_name : 'this guest') + '? Any money recorded on it leaves the revenue totals. To keep the record, mark it cancelled instead.');
+            if (!ok) return;
+            try {
+                await slFetch('/admin/api/shortlet/bookings/' + bookingId, { method: 'DELETE' });
+                loadShortlet();
+            } catch (e) { alert(e.message || 'Could not delete the booking'); }
+        }
+"""
+
 PAYROLL_PANEL_HTML = """
 <div class="flex items-start justify-between gap-4 mb-4 flex-wrap">
     <div>
@@ -9022,6 +9685,9 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
             <button onclick="showSection('accountsSection')" class="ceo-nav-btn sb-item w-full px-3 py-2.5 rounded-lg flex items-center gap-3 text-sm text-left">
                 <i class="fas fa-users w-5 text-center flex-shrink-0"></i><span class="sb-label">Accounts</span>
             </button>
+            <button onclick="showSection('shortletSection')" class="ceo-nav-btn sb-item w-full px-3 py-2.5 rounded-lg flex items-center gap-3 text-sm text-left">
+                <i class="fas fa-umbrella-beach w-5 text-center flex-shrink-0"></i><span class="sb-label">Shortlet (Airbnb)</span>
+            </button>
             <button onclick="showSection('payrollSection')" class="ceo-nav-btn sb-item w-full px-3 py-2.5 rounded-lg flex items-center gap-3 text-sm text-left">
                 <i class="fas fa-hand-holding-usd w-5 text-center flex-shrink-0"></i><span class="sb-label">Payroll</span>
             </button>
@@ -9310,6 +9976,11 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         <!-- PAYROLL SECTION (shared panel, see PAYROLL_PANEL_HTML) -->
         <section id="payrollSection" class="mb-8 hidden">
 """ + PAYROLL_PANEL_HTML + """
+        </section>
+
+        <!-- SHORTLET SECTION (shared panel, see SHORTLET_PANEL_HTML) -->
+        <section id="shortletSection" class="mb-8 hidden">
+""" + SHORTLET_PANEL_HTML + """
         </section>
 
         <!-- APPROVALS SECTION -->
@@ -11651,7 +12322,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
 
         // ===== CEO SECTION NAVIGATION =====
         function showSection(sectionId, skipCollapse = false) {
-            const sections = ['overviewSection','tenantsSection','unitTypesSection','paymentsSection','signaturesSection','accountsSection','payrollSection','approvalsSection','investorsSection','propertiesSection','constructionSection','capitalSection','maintenanceSection','contentSection','teamSection','inquiriesSection2','propertiesTableSection','contractsSection','residentTermsSection'];
+            const sections = ['overviewSection','tenantsSection','unitTypesSection','paymentsSection','signaturesSection','accountsSection','payrollSection','shortletSection','approvalsSection','investorsSection','propertiesSection','constructionSection','capitalSection','maintenanceSection','contentSection','teamSection','inquiriesSection2','propertiesTableSection','contractsSection','residentTermsSection'];
             sections.forEach(id => {
                 const el = document.getElementById(id);
                 if (el) el.classList.add('hidden');
@@ -11666,6 +12337,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
             if (sectionId === 'signaturesSection') { loadPendingContracts(); loadCompletedContracts(); }
             if (sectionId === 'accountsSection') { loadAccounts(); loadInvestorAccountOptions(); loadResetRequests(); }
             if (sectionId === 'payrollSection') { loadPayroll(); }
+            if (sectionId === 'shortletSection') { loadShortlet(); }
             if (sectionId === 'approvalsSection') { loadApprovals(); }
             if (sectionId === 'investorsSection') { loadInvestors(); loadInvestorAccountOptions(); loadInvestorPropertyDropdowns(); }
             if (sectionId === 'tenantsSection') { loadTenants(); tnPopulatePropertyDropdown(); tnUtRefreshForProperty(); fillServicedBySelect(document.getElementById('tnServicedBy')); }
@@ -13006,7 +13678,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
 
         window.PR_IS_CEO = true;
         window.PR_USER_NAME = {{ user_name | tojson }};
-""" + PAYROLL_PANEL_JS + """
+""" + PAYROLL_PANEL_JS + SHORTLET_PANEL_JS + """
 
         // ===== SIGNUP APPROVALS =====
         const APPROVAL_ROLE_COLORS = { INVESTOR:'bg-emerald-700', MANAGER:'bg-blue-700', ACCOUNTANT:'bg-green-700', REALTOR:'bg-amber-700', PA:'bg-purple-700' };
@@ -13993,6 +14665,7 @@ ROLE_DASHBOARD_TEMPLATE = """
                 {label:'Construction', icon:'fa-hard-hat', tab:'mgrTabConstruction'},
                 {label:'Capital Calc', icon:'fa-calculator', tab:'mgrTabCapital'},
                 {label:'Maintenance', icon:'fa-tools', tab:'mgrTabMaintenance'},
+                {label:'Shortlet (Airbnb)', icon:'fa-umbrella-beach', panel:'shortletPanelSection'},
                 {label:'Payroll', icon:'fa-hand-holding-usd', panel:'payrollPanelSection'},
             ],
             ACCOUNTANT: [
@@ -14001,6 +14674,7 @@ ROLE_DASHBOARD_TEMPLATE = """
                 {label:'Cash Flow', icon:'fa-water', scroll:'accBlockCashFlow'},
                 {label:'Project Expenses', icon:'fa-receipt', scroll:'accBlockExpenses'},
                 {label:'Rent Roll', icon:'fa-list', scroll:'accBlockRentRoll'},
+                {label:'Shortlet (Airbnb)', icon:'fa-umbrella-beach', panel:'shortletPanelSection'},
                 {label:'Payroll', icon:'fa-hand-holding-usd', panel:'payrollPanelSection'},
             ],
             REALTOR: [
@@ -14086,16 +14760,17 @@ ROLE_DASHBOARD_TEMPLATE = """
         function navTo(role, idx) {
             const it = (ROLE_NAV[role] || [])[idx];
             if (!it) return;
-            const panel = document.getElementById('payrollPanelSection');
+            const SHARED_PANELS = ['payrollPanelSection', 'shortletPanelSection'];
             const titleEl = document.getElementById('portalTitle');
+            SHARED_PANELS.forEach(id => document.getElementById(id)?.classList.add('hidden'));
             if (it.panel) {
                 ALL_ROLES.forEach(r => document.getElementById('roleSection_' + r)?.classList.add('hidden'));
-                if (panel) panel.classList.remove('hidden');
-                if (titleEl) titleEl.textContent = 'Payroll';
-                if (typeof loadPayroll === 'function') loadPayroll();
+                document.getElementById(it.panel)?.classList.remove('hidden');
+                if (titleEl) titleEl.textContent = it.label;
+                if (it.panel === 'payrollPanelSection' && typeof loadPayroll === 'function') loadPayroll();
+                if (it.panel === 'shortletPanelSection' && typeof loadShortlet === 'function') loadShortlet();
                 window.scrollTo({top: 0});
             } else {
-                if (panel) panel.classList.add('hidden');
                 if (activeRole !== role) {
                     switchRole(role);
                 } else {
@@ -14118,7 +14793,7 @@ ROLE_DASHBOARD_TEMPLATE = """
 
         window.PR_IS_CEO = false;
         window.PR_USER_NAME = USER_NAME;
-""" + PAYROLL_PANEL_JS + """
+""" + PAYROLL_PANEL_JS + SHORTLET_PANEL_JS + """
     </script>
 
     <!-- CONTRACT SIGNING OVERLAY -->
@@ -15178,6 +15853,10 @@ ROLE_DASHBOARD_TEMPLATE = """
         <section id="payrollPanelSection" class="hidden">
 """ + PAYROLL_PANEL_HTML + """
         </section>
+        <!-- SHORTLET (shared panel, see SHORTLET_PANEL_HTML) -->
+        <section id="shortletPanelSection" class="hidden">
+""" + SHORTLET_PANEL_HTML + """
+        </section>
         {% endif %}
 
     </main>
@@ -15264,6 +15943,7 @@ ROLE_DASHBOARD_TEMPLATE = """
         function switchRole(role) {
             activeRole = role;
             document.getElementById('payrollPanelSection')?.classList.add('hidden');
+            document.getElementById('shortletPanelSection')?.classList.add('hidden');
             ALL_ROLES.forEach(r => {
                 const sec = document.getElementById('roleSection_' + r);
                 if (sec) sec.classList.toggle('hidden', r !== role);
