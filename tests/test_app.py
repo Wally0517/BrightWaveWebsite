@@ -788,3 +788,39 @@ def test_project_returns_fixed_monthly_repayment_and_real_records(client):
     assert d['income']['rooms_let_now'] == 1 and d['income']['let_now_pct'] == 10
     row = [y for y in d['actual']['years'] if y['year'] == 2025][0]
     assert (row['collected'], row['commission'], row['repairs'], row['kept']) == (750000, 75000, 40000, 635000)
+
+
+def test_project_returns_access_csrf_and_bad_input(client):
+    from app import Property
+    with flask_app.app_context():
+        create_admin('sec_ceo', role='CEO')
+        for role in ('PA', 'REALTOR', 'INVESTOR', 'MANAGER'):
+            create_admin('sec_' + role.lower(), role=role)
+        prop = Property(title='<img src=x onerror=1>', description='d', property_type='hostel', location='Malete')
+        db.session.add(prop)
+        db.session.commit()
+        pid = prop.id
+    # Not signed in: sent to the login page, never the figures
+    assert client.get(f'/admin/api/returns?property_id={pid}').status_code == 302
+    assert client.put(f'/admin/api/returns/{pid}', json={'values': {}}).status_code == 302
+    for role in ('pa', 'realtor', 'investor', 'manager'):
+        login(client, 'sec_' + role)
+        assert client.get(f'/admin/api/returns?property_id={pid}').status_code == 403
+        assert client.post('/admin/api/returns', json={'property_id': pid}, headers=admin_headers(client)).status_code == 403
+        assert client.put(f'/admin/api/returns/{pid}', json={'values': {}}, headers=admin_headers(client)).status_code == 403
+        client.post('/admin/logout', headers=admin_headers(client))
+    login(client, 'sec_ceo')
+    # Changing or even recalculating needs the CSRF token
+    assert client.put(f'/admin/api/returns/{pid}', json={'values': {'commission_pct': 0}}).status_code == 403
+    assert client.post('/admin/api/returns', json={'property_id': pid}).status_code == 403
+    h = admin_headers(client)
+    # Junk input is clamped or ignored, never a crash and never stored raw
+    assert client.post('/admin/api/returns', json=[1, 2], headers=h).status_code == 200
+    assert client.post('/admin/api/returns', json={'property_id': 'abc; drop table', 'values': 'x'}, headers=h).status_code == 200
+    bad = {'commission_pct': 'Infinity', 'reserve_pct': -5, 'occupancy_pct': 'NaN', 'loan_years': 1e9, 'loan_monthly': '<script>',
+           'target_years': None, 'staff_ids': ['1; --', {'a': 1}, 999999, '7']}
+    saved = client.put(f'/admin/api/returns/{pid}', json={'values': bad}, headers=h).get_json()
+    v = saved['data']['values']
+    assert (v['commission_pct'], v['reserve_pct'], v['loan_years'], v['loan_monthly']) == (100, 0, 40, 0)
+    assert 0 <= v['occupancy_pct'] <= 100 and 1 <= v['target_years'] <= 40 and v['staff_ids'] == [7, 999999]
+    assert client.put('/admin/api/returns/987654', json={'values': {}}, headers=h).status_code == 404

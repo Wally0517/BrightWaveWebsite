@@ -5639,12 +5639,12 @@ def _returns_values(plan, overrides=None):
         out[key] = min(max(val, low), high)
     ids = overrides['staff_ids'] if overrides is not None and 'staff_ids' in overrides else (plan.staff_ids if plan is not None else [])
     clean = set()
-    for i in (ids if isinstance(ids, (list, tuple)) else []):
+    for i in (ids[:500] if isinstance(ids, (list, tuple)) else []):
         try:
             clean.add(int(i))
         except (TypeError, ValueError):
             pass
-    out['staff_ids'] = sorted(clean)
+    out['staff_ids'] = sorted(clean)[:200]
     return out
 
 
@@ -5877,7 +5877,9 @@ def admin_project_returns():
         admin = _returns_guard()
         if not admin:
             return jsonify({"success": False, "message": "Returns are limited to the CEO and Accountant"}), 403
-        body = (request.get_json(silent=True) or {}) if request.method == 'POST' else {}
+        body = request.get_json(silent=True) if request.method == 'POST' else {}
+        if not isinstance(body, dict):
+            body = {}
         props = Property.query.order_by(Property.created_at.asc()).all()
         prop_id = body.get('property_id') or request.args.get('property_id', type=int)
         prop = None
@@ -5912,7 +5914,9 @@ def admin_project_returns_save(property_id):
         prop = Property.query.get(property_id)
         if not prop:
             return jsonify({"success": False, "message": "Project not found"}), 404
-        data = request.get_json(silent=True) or {}
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            data = {}
         plan = ProjectReturnPlan.query.filter_by(property_id=prop.id).first()
         v = _returns_values(plan, data.get('values') if isinstance(data.get('values'), dict) else {})
         if plan is None:
