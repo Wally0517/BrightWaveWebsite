@@ -1662,7 +1662,7 @@ All property data, client information, tenant details, team data, and operationa
 The Manager agrees to maintain the highest professional standards in all interactions with tenants, clients, contractors, and team members. Any conduct that damages the reputation of BrightWave Habitat Enterprise, involves misuse of Company resources, or constitutes a conflict of interest, may result in immediate access revocation and legal action under applicable Nigerian law.
 
 5. COMMISSION STRUCTURE
-The Manager is entitled to a commission of 10% of the gross rent value per unit successfully leased or let on behalf of BrightWave Habitat Enterprise during their term of engagement. Commission is payable upon confirmed tenant occupancy and verified receipt of the tenant's first full payment. The CEO reserves the right to adjust commission terms with 14 days written notice. No commission is payable on transactions not confirmed in writing by the CEO.
+The Manager is entitled to a commission of 10% of the gross rent value per unit successfully leased or let on behalf of BrightWave Habitat Enterprise during their term of engagement. The 10% is contained within the rent the tenant pays (it is not added on top), and it is earned for the first year of the tenancy and again for each further year that the tenant renews, for as long as the Manager remains engaged. Commission is payable upon confirmed tenant occupancy and verified receipt of the tenant's first full payment. The CEO reserves the right to adjust commission terms with 14 days written notice. No commission is payable on transactions not confirmed in writing by the CEO.
 
 6. DATA SECURITY
 The Manager is solely responsible for keeping their login credentials secure and must not share access with any other person under any circumstances. Any suspected breach of system security must be reported to the CEO immediately. Unauthorised sharing of access credentials constitutes a material breach of this agreement.
@@ -7078,7 +7078,7 @@ def admin_payroll_statement_pdf(employee_id):
         pdf.set_font(F, '', 8)
         pdf.set_text_color(*pdf._palette['SLATE'])
         pdf.multi_cell(usable, 4.5, 'This statement is produced from the BrightWave Habitat Enterprise payroll records and serves as a record of payments made to the staff member named above. '
-                       'Commission is 10% of the gross yearly rent on units serviced by the staff member in the month shown. '
+                       'Commission is 10% of the yearly rent (contained within the rent the tenant pays) on units serviced by the staff member, earned in the first year and again each year the tenant renews. '
                        f'Prepared by {_actor_name(actor)} on {today.strftime("%d %B %Y")}.')
         pdf.ln(2)
         pdf.set_font(F, 'B', 8.5)
@@ -9331,7 +9331,7 @@ PAYROLL_PANEL_HTML = """
 <div class="flex items-start justify-between gap-4 mb-4 flex-wrap">
     <div>
         <h2 class="text-xl font-semibold text-white">Payroll</h2>
-        <p class="text-xs text-gray-400 mt-1">Staff do not need a login to be on payroll. Manager/Realtor accounts earn 10% commission per unit they serviced; everyone else earns the monthly salary set on their staff record.</p>
+        <p class="text-xs text-gray-400 mt-1">Staff do not need a login to be on payroll. Manager/Realtor accounts earn 10% of the yearly rent on each unit they serviced, in the first year and again each year the tenant renews; everyone else earns the monthly salary set on their staff record.</p>
     </div>
     <div class="flex items-end gap-2 flex-wrap">
         <div>
@@ -15155,7 +15155,7 @@ body{font-family:'Times New Roman',serif;color:#000;background:#fff;font-size:11
             });
             tour.addStep({
                 id: 'payroll', title: 'Payroll',
-                text: 'Tracks 10% commission per unit serviced by a Manager/Realtor + flat salary for Accountant/PA. CEO and Investors are excluded automatically.',
+                text: 'Tracks 10% commission per unit serviced by a Manager/Realtor (first year and every renewal year) + flat salary for Accountant/PA. CEO and Investors are excluded automatically.',
                 attachTo: { element: 'button[onclick*="payrollSection"]', on: 'right' },
                 buttons: [skipBtn, nextBtn],
             });
@@ -19025,7 +19025,7 @@ body{font-family:'Times New Roman',serif;color:#000;background:#fff;font-size:11
             if (role === 'MANAGER' || role === 'REALTOR') {
                 return [
                     { id: 'welcome', title: 'Welcome aboard', text: 'A quick 2-step tour. Skip any time.', buttons: [skip, next] },
-                    { id: 'tenants', title: 'Tenants & Commission', text: 'Each tenant you sign gets recorded with you as "Serviced By". You earn 10% of every unit. Track it in real time.', buttons: [skip, done] },
+                    { id: 'tenants', title: 'Tenants & Commission', text: 'Each tenant you sign gets recorded with you as "Serviced By". You earn 10% of the yearly rent on every unit, and again each year the tenant renews. Track it in real time.', buttons: [skip, done] },
                 ];
             }
             return [
