@@ -1202,7 +1202,7 @@ document.addEventListener('keydown', (e) => {
             </span>
           </div>
         ` : ''}
-        ${property.construction_status === 'completed' ? '<div class="absolute top-4 left-4"><span class="bg-emerald-500 text-white px-3 py-1 rounded-full text-sm font-bold">' + (/^opening/i.test(property.price_type || '') ? 'Opening Soon' : 'Now Open') + '</span></div>' : ''}
+        ${property.construction_status === 'completed' ? '<div class="absolute top-4 left-4"><span class="bg-emerald-500 text-white px-3 py-1 rounded-full text-sm font-bold">' + (/open(s|ing)/i.test(property.price_type || '') ? 'Opening Soon' : 'Now Open') + '</span></div>' : ''}
         ${property.featured ? '<div class="absolute top-4 right-4"><span class="bg-slate-700 text-white px-3 py-1 rounded-full text-sm font-bold"><i class="fas fa-star mr-1"></i>Featured</span></div>' : ''}
       </div>
       <div class="p-6">
@@ -1241,8 +1241,8 @@ document.addEventListener('keydown', (e) => {
   title: 'BrightWave Apartment Phase 1',
   type: 'hostel',
   location: 'Malete, Kwara State',
-  price: null,
-  price_type: 'Opening December 2026',
+  price: 750000,
+  price_type: 'per year (opens mid December)',
   description: 'Ten self-contained student apartments near KWASU with 24/7 security, solar power and a recreation courtyard.',
             construction_status: 'completed',
   featured: true,
