@@ -824,3 +824,22 @@ def test_project_returns_access_csrf_and_bad_input(client):
     assert (v['commission_pct'], v['reserve_pct'], v['loan_years'], v['loan_monthly']) == (100, 0, 40, 0)
     assert 0 <= v['occupancy_pct'] <= 100 and 1 <= v['target_years'] <= 40 and v['staff_ids'] == [7, 999999]
     assert client.put('/admin/api/returns/987654', json={'values': {}}, headers=h).status_code == 404
+
+
+def test_security_headers_and_plan_notes(client):
+    from app import Property
+    r = client.get('/')
+    csp = r.headers.get('Content-Security-Policy', '')
+    assert "object-src 'none'" in csp and "frame-ancestors 'self'" in csp and "form-action 'self'" in csp
+    assert 'Strict-Transport-Security' not in r.headers                      # plain http: no HSTS
+    assert client.get('/', headers={'X-Forwarded-Proto': 'https'}).headers['Strict-Transport-Security'] == 'max-age=31536000'
+    with flask_app.app_context():
+        create_admin('note_ceo', role='CEO')
+        prop = Property(title='Notes Home', description='d', property_type='shortlet', location='Lekki', price=180000)
+        db.session.add(prop)
+        db.session.commit()
+        pid = prop.id
+    login(client, 'note_ceo')
+    saved = client.put(f'/admin/api/returns/{pid}', json={'values': {'notes': 'Rate is an estimate ' + 'x' * 5000}},
+                       headers=admin_headers(client)).get_json()
+    assert saved['data']['values']['notes'].startswith('Rate is an estimate') and len(saved['data']['values']['notes']) == 2000

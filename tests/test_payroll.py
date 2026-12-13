@@ -262,7 +262,7 @@ def test_pay_cycle_from_the_25th_matches_upfront_then_monthly_payments(client):
         @classmethod
         def today(cls):
             return _d(2026, 11, 8)
-    with patch('app.date_type', FakeDate):
+    with patch('app.date_type', FakeDate), patch('app._today_wat', lambda: _d(2026, 11, 8)):
         for m in (8, 9, 10):
             row = next(x for x in json.loads(client.get(f'/admin/api/payroll/summary?year=2026&month={m}').data)['rows'] if x['employee_id'] == emp['id'])
             assert row['salary'] == 30000 and row['already_paid'] == 30000 and row['outstanding'] == 0, (m, row)

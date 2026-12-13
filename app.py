@@ -418,6 +418,7 @@ class ProjectReturnPlan(db.Model):
     loan_monthly = db.Column(db.Float, nullable=False, default=0)         # fixed repayment; when set, the length is worked out
     target_years = db.Column(db.Float, nullable=False, default=10)        # when we want the capital back
     staff_ids = db.Column(db.JSON, nullable=True)                         # payroll roster ids charged to this project
+    notes = db.Column(db.Text, nullable=True)                             # where the figures came from (estimate, bank quote...)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
@@ -1466,6 +1467,8 @@ def ensure_unit_type_migrations():
         pending.append('ALTER TABLE tenant ADD COLUMN unit_type_id INTEGER')
     if insp.has_table('property_unit_type') and not has_column('property_unit_type', 'caution_fee'):
         pending.append('ALTER TABLE property_unit_type ADD COLUMN caution_fee FLOAT DEFAULT 50000')
+    if insp.has_table('project_return_plan') and not has_column('project_return_plan', 'notes'):
+        pending.append('ALTER TABLE project_return_plan ADD COLUMN notes TEXT')
 
     for stmt in pending:
         try:
@@ -2021,8 +2024,35 @@ def enforce_admin_csrf():
     return None
 
 
+# Browsers may only load scripts, styles, fonts and frames from this site and the hosts named
+# here. Inline script/style stays allowed because the pages and Tailwind's CDN build rely on it;
+# the policy still blocks unknown script hosts, plugins, foreign framing, <base> hijacks and
+# forms that post to another site.
+CONTENT_SECURITY_POLICY = '; '.join([
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.tailwindcss.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com",
+    "font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com https://cdn.jsdelivr.net",
+    "img-src 'self' data: blob: https:",
+    "media-src 'self' blob: https:",
+    "connect-src 'self' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com",
+    "frame-src 'self' blob: https://maps.google.com https://www.google.com https://www.youtube.com https://www.youtube-nocookie.com https://player.vimeo.com",
+    "worker-src 'self' blob:",
+    "manifest-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'self'",
+])
+
+
 @app.after_request
 def apply_security_headers(response):
+    response.headers.setdefault('Content-Security-Policy', CONTENT_SECURITY_POLICY)
+    forwarded_proto = (request.headers.get('X-Forwarded-Proto') or '').split(',')[0].strip().lower()
+    if request.is_secure or forwarded_proto == 'https':
+        # Tell browsers to use HTTPS for this site for the next year
+        response.headers.setdefault('Strict-Transport-Security', 'max-age=31536000')
     response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
     response.headers.setdefault('X-Content-Type-Options', 'nosniff')
     response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
@@ -5645,6 +5675,8 @@ def _returns_values(plan, overrides=None):
         except (TypeError, ValueError):
             pass
     out['staff_ids'] = sorted(clean)[:200]
+    notes = overrides['notes'] if overrides is not None and 'notes' in overrides else (getattr(plan, 'notes', None) if plan is not None else '')
+    out['notes'] = str(notes or '')[:2000]
     return out
 
 
@@ -5925,6 +5957,7 @@ def admin_project_returns_save(property_id):
         for key in RETURNS_FIELDS:
             setattr(plan, key, v[key])
         plan.staff_ids = v['staff_ids']
+        plan.notes = v['notes'] or None
         db.session.commit()
         return jsonify({"success": True, "message": "Figures saved.", "data": _returns_build(prop)})
     except Exception as e:
@@ -9127,6 +9160,7 @@ RETURNS_PANEL_HTML = """
     </div>
     <p id="rtIncomeNote" class="text-[11px] text-gray-500 mt-3"></p>
     <p id="rtLoanNote" class="text-[11px] text-gray-500 mt-1"></p>
+    <div class="mt-3"><label class="block text-[11px] text-gray-400 mb-1">Notes: where these figures came from (estimate, bank quote, date)</label><textarea id="rtNotes" rows="2" maxlength="2000" oninput="rtChanged()" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></textarea></div>
     <div class="border-t border-gray-700 mt-4 pt-3">
         <p class="text-xs font-semibold text-white">Staff paid from this project</p>
         <p class="text-[11px] text-gray-500 mb-2">Tick the people whose pay this project carries (security, cleaner, caretaker). Their pay comes from Payroll: when a salary changes there, it changes here.</p>
@@ -9189,6 +9223,7 @@ RETURNS_PANEL_JS = """
         function rtCollect() {
             const values = {};
             Object.keys(RT_FIELDS).forEach(id => { const el = document.getElementById(id); if (el) values[RT_FIELDS[id]] = el.value; });
+            values.notes = (document.getElementById('rtNotes') || {}).value || '';
             values.staff_ids = Array.from(document.querySelectorAll('#rtStaff input[type=checkbox]:checked')).map(c => Number(c.value));
             return values;
         }
@@ -9241,6 +9276,7 @@ RETURNS_PANEL_JS = """
             document.querySelectorAll('.rt-shortlet').forEach(el => el.classList.toggle('hidden', !shortlet));
             if (fillInputs) {
                 Object.keys(RT_FIELDS).forEach(id => { const el = document.getElementById(id); if (el) el.value = v[RT_FIELDS[id]] == null ? '' : v[RT_FIELDS[id]]; });
+                const notesEl = document.getElementById('rtNotes'); if (notesEl) notesEl.value = v.notes || '';
                 set('rtAdjustHint', d.saved ? 'Change any figure and everything on this page recalculates.' : 'These are starting figures. Change them to match the project, then save.');
                 html('rtStaff', (d.staff || []).length ? d.staff.map(s => `
                     <label class="flex items-center gap-2 bg-gray-900/40 border border-gray-700 rounded-lg px-3 py-2 text-xs text-gray-200">
