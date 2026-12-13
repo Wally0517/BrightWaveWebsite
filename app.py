@@ -397,6 +397,30 @@ class ShortletSettings(db.Model):
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class ProjectReturnPlan(db.Model):
+    """The assumptions behind one project's yearly return and payback (one row per property).
+    Rent, capital spent and staff pay are NOT stored here: they are read live from unit types,
+    approved expenses and the payroll roster, so the figures move when those change."""
+    __tablename__ = 'project_return_plan'
+    id = db.Column(db.Integer, primary_key=True)
+    property_id = db.Column(db.Integer, db.ForeignKey('property.id'), unique=True, nullable=False)
+    commission_pct = db.Column(db.Float, nullable=False, default=10)      # inside the price the customer pays
+    reserve_pct = db.Column(db.Float, nullable=False, default=5)          # of income, kept back for repairs
+    occupancy_pct = db.Column(db.Float, nullable=False, default=100)      # rentals: share of rooms let
+    nights_per_month = db.Column(db.Float, nullable=False, default=12)    # shortlets: nights booked
+    rent_change_pct = db.Column(db.Float, nullable=False, default=0)      # yearly change in price
+    cost_change_pct = db.Column(db.Float, nullable=False, default=0)      # yearly change in running costs
+    other_yearly_costs = db.Column(db.Float, nullable=False, default=0)   # power, water, internet, levies...
+    extra_capital = db.Column(db.Float, nullable=False, default=0)        # money put in that is not under project expenses
+    loan_amount = db.Column(db.Float, nullable=False, default=0)
+    loan_rate_pct = db.Column(db.Float, nullable=False, default=0)        # yearly interest
+    loan_years = db.Column(db.Float, nullable=False, default=0)
+    loan_monthly = db.Column(db.Float, nullable=False, default=0)         # fixed repayment; when set, the length is worked out
+    target_years = db.Column(db.Float, nullable=False, default=10)        # when we want the capital back
+    staff_ids = db.Column(db.JSON, nullable=True)                         # payroll roster ids charged to this project
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class Employee(db.Model):
     """Payroll staff roster. A staff member does NOT need a login account.
     When user_id is set the row is linked to an Admin (commission tracking + salary sync)."""
@@ -4964,11 +4988,12 @@ def admin_payment_detail(payment_id):
 
 
 # ========== PAYROLL ==========
-# Pricing model: the Yearly Rent stored on a tenant is the GROSS total the tenant pays
-# (base + 10% markup bundled). The 10% markup is the Manager/Realtor commission —
-# funded by the tenant, not deducted from company revenue.
-#   base       = total / 1.10
-#   commission = total - base   (== total / 11)
+# Pricing model (decided by the CEO, Dec 2026): the Yearly Rent stored on a tenant is the
+# price the tenant pays, and the Manager/Realtor commission is 10% INSIDE that price.
+#   commission    = price * 0.10
+#   company keeps = price - commission
+# It is earned in the month the tenant is first recorded, and again in the same month of
+# every later year while the tenant is still active (a renewal).
 # Every other staff member earns the flat Employee.monthly_salary for the month.
 #
 # Staff live in the Employee roster. A staff member does NOT need a login account;
@@ -5218,21 +5243,26 @@ def compute_employee_payroll(emp, year, month):
     if qualifies:
         tenants = Tenant.query.filter(
             Tenant.serviced_by_id == user.id,
-            extract('year', Tenant.created_at) == year,
             extract('month', Tenant.created_at) == month,
         ).all()
         for t in tenants:
-            total_paid = float(t.monthly_rent or 0)  # legacy field name; stores gross yearly total
-            base = total_paid / (1 + PAYROLL_COMMISSION_RATE)
-            commission = total_paid - base
+            if not t.created_at or t.created_at.year > year:
+                continue
+            lease_year = year - t.created_at.year + 1   # 1 = the year the tenant came in
+            if lease_year > 1 and (t.status or 'active') != 'active':
+                continue                                # left: no renewal commission
+            total_paid = float(t.monthly_rent or 0)  # legacy field name; stores the yearly price
+            commission = total_paid * PAYROLL_COMMISSION_RATE
             commission_total += commission
             commission_lines.append({
                 'tenant_id': t.id,
                 'tenant_name': t.name,
                 'unit_number': t.unit_number,
                 'annual_rent': total_paid,
-                'base_rent': base,
+                'base_rent': total_paid - commission,
                 'commission': commission,
+                'lease_year': lease_year,
+                'is_renewal': lease_year > 1,
             })
 
     active_in_month = _employee_active_in_month(emp, year, month)
@@ -5317,7 +5347,7 @@ def _parse_period(args_or_data, default_today=True):
 def admin_my_commission():
     """Self-scoped earnings for the current month — what payroll would actually pay
     this user. Realtor/Manager see commission only on the leases THEY serviced
-    (Tenant.serviced_by_id), using the real base+markup model (commission = gross/11),
+    (Tenant.serviced_by_id): 10% inside the yearly price, first year and each renewal year,
     not a company-wide ×10% estimate."""
     try:
         admin = get_current_admin()
@@ -5576,6 +5606,327 @@ def admin_shortlet_booking_detail(booking_id):
         db.session.rollback()
         logger.error(f"Shortlet booking update error: {e}")
         return jsonify({"success": False, "message": "Could not save the booking"}), 500
+
+
+# ===== PROJECT RETURNS (what the company keeps each year, and when the capital comes back) =====
+RETURNS_ACCESS_ROLES = ('CEO', 'ACCOUNTANT')
+RETURNS_HORIZON = 40  # years projected
+RETURNS_FIELDS = {    # name: (default, lowest, highest)
+    'commission_pct': (10, 0, 100), 'reserve_pct': (5, 0, 100), 'occupancy_pct': (100, 0, 100),
+    'nights_per_month': (12, 0, 31), 'rent_change_pct': (0, -50, 100), 'cost_change_pct': (0, -50, 100),
+    'other_yearly_costs': (0, 0, 1e12), 'extra_capital': (0, 0, 1e13),
+    'loan_amount': (0, 0, 1e13), 'loan_rate_pct': (0, 0, 100), 'loan_years': (0, 0, 40),
+    'loan_monthly': (0, 0, 1e12),
+    'target_years': (10, 1, 40),
+}
+
+
+def _returns_values(plan, overrides=None):
+    """Saved assumptions for a project, with any what-if values from the screen laid on top."""
+    out = {}
+    for key, (default, low, high) in RETURNS_FIELDS.items():
+        raw = getattr(plan, key, None) if plan is not None else None
+        if raw is None:
+            raw = default
+        if overrides is not None and key in overrides:
+            raw = overrides[key] if overrides[key] not in (None, '') else 0
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            val = float(default)
+        if val != val:  # NaN
+            val = float(default)
+        out[key] = min(max(val, low), high)
+    ids = overrides['staff_ids'] if overrides is not None and 'staff_ids' in overrides else (plan.staff_ids if plan is not None else [])
+    clean = set()
+    for i in (ids if isinstance(ids, (list, tuple)) else []):
+        try:
+            clean.add(int(i))
+        except (TypeError, ValueError):
+            pass
+    out['staff_ids'] = sorted(clean)
+    return out
+
+
+def _returns_loan(amount, rate_pct, years, monthly_pay=0):
+    """Loan repayments. Two ways in:
+    - a fixed monthly repayment (monthly_pay): the length is worked out from it;
+    - otherwise a length in years: the level monthly repayment is worked out.
+    'never' is True when the fixed repayment does not even cover the monthly interest."""
+    from math import ceil, log
+    out = {'monthly': 0.0, 'months': 0, 'total': 0.0, 'interest': 0.0, 'never': False, 'interest_only': 0.0}
+    amount = amount or 0
+    if amount <= 0:
+        return out
+    r = (rate_pct or 0) / 1200.0
+    out['interest_only'] = amount * r
+    if (monthly_pay or 0) > 0:
+        out['monthly'] = float(monthly_pay)
+        if r == 0:
+            exact = amount / monthly_pay
+        elif monthly_pay <= amount * r:
+            out.update(never=True, months=RETURNS_HORIZON * 12, total=monthly_pay * RETURNS_HORIZON * 12)
+            return out
+        else:
+            exact = -log(1 - amount * r / monthly_pay) / log(1 + r)
+        out['months'] = int(ceil(exact - 1e-9))
+        out['total'] = monthly_pay * exact
+    else:
+        months = int(round((years or 0) * 12))
+        if months <= 0:
+            return out
+        out['months'] = months
+        out['monthly'] = amount / months if r == 0 else amount * r / (1 - (1 + r) ** -months)
+        out['total'] = out['monthly'] * months
+    out['interest'] = out['total'] - amount
+    return out
+
+
+def _returns_project(income_y1, capital, staff_yearly, investor_by_year, v):
+    """Year-by-year money for one project. Pure arithmetic, no database.
+
+    Each year:  income
+              - commission (a share of income, inside the price)
+              - repairs reserve (a share of income)
+              - staff pay, other running costs (both move with cost_change_pct)
+              - loan repayments (while the loan runs)
+              - investor payouts
+              = what the company keeps.
+    Payback is the point where everything kept so far adds up to the capital put in."""
+    c = v['commission_pct'] / 100.0
+    r = v['reserve_pct'] / 100.0
+    g = v['rent_change_pct'] / 100.0
+    i = v['cost_change_pct'] / 100.0
+    loan_info = _returns_loan(v['loan_amount'], v['loan_rate_pct'], v['loan_years'], v['loan_monthly'])
+    monthly, loan_months = loan_info['monthly'], loan_info['months']
+    rows, kept_so_far, payback = [], 0.0, None
+    fixed_by_year, growth_by_year = [], []
+    for n in range(1, RETURNS_HORIZON + 1):
+        growth = (1 + g) ** (n - 1)
+        cost_growth = (1 + i) ** (n - 1)
+        income = income_y1 * growth
+        commission = income * c
+        reserve = income * r
+        staff = staff_yearly * cost_growth
+        other = v['other_yearly_costs'] * cost_growth
+        loan = monthly * max(min(loan_months - (n - 1) * 12, 12), 0)
+        investors = investor_by_year[n - 1] if n - 1 < len(investor_by_year) else 0.0
+        kept = income - commission - reserve - staff - other - loan - investors
+        before = kept_so_far
+        kept_so_far += kept
+        if payback is None and capital > 0 and kept > 0 and kept_so_far >= capital:
+            payback = (n - 1) + (capital - before) / kept
+        fixed_by_year.append(staff + other + loan + investors)
+        growth_by_year.append(growth)
+        rows.append({'year': n, 'income': round(income), 'commission': round(commission), 'reserve': round(reserve),
+                     'staff': round(staff), 'other': round(other), 'loan': round(loan), 'investors': round(investors),
+                     'kept': round(kept), 'kept_so_far': round(kept_so_far),
+                     'still_to_recover': round(max(capital - kept_so_far, 0))})
+
+    # Income needed in year 1 (a) so the year does not lose money, (b) to have the capital back by the target year
+    share_kept = 1 - c - r
+    target = int(round(v['target_years']))
+    need_even = need_target = None
+    if share_kept > 0:
+        need_even = fixed_by_year[0] / share_kept
+        need_target = (capital + sum(fixed_by_year[:target])) / (share_kept * sum(growth_by_year[:target]))
+    first = rows[0]
+    return {
+        'years': rows,
+        'payback_years': round(payback, 1) if payback is not None else None,
+        'year1': first,
+        'return_pct': round(first['kept'] * 100.0 / capital, 1) if capital > 0 else None,
+        'loan': {'monthly': round(monthly), 'months': loan_months, 'total': round(loan_info['total']),
+                 'interest': round(loan_info['interest']), 'never': loan_info['never'],
+                 'interest_only': round(loan_info['interest_only'])},
+        'need_income_even': need_even, 'need_income_target': need_target, 'target_years': target,
+    }
+
+
+def _returns_build(prop, overrides=None):
+    """Everything the Returns screen needs for one project."""
+    plan = ProjectReturnPlan.query.filter_by(property_id=prop.id).first()
+    v = _returns_values(plan, overrides)
+    today = _today_wat()
+    is_shortlet = prop.property_type == 'shortlet'
+
+    # Capital: approved project expenses plus money the CEO says went in outside that ledger
+    spent = _capital_totals(ProjectExpense.query.filter_by(property_id=prop.id).all())['approved']
+    capital = spent + v['extra_capital']
+
+    # Income at today's prices
+    unit_types = [u for u in PropertyUnitType.query.filter_by(property_id=prop.id).all() if u.is_active is not False]
+    rooms = sum(int(u.total_count or 0) for u in unit_types)
+    full_rent = sum(float(u.annual_price or 0) * int(u.total_count or 0) for u in unit_types)
+    nightly = float(prop.price or 0)
+    nights_year = v['nights_per_month'] * 12
+    if is_shortlet:
+        income_y1 = nightly * nights_year
+    else:
+        income_y1 = full_rent * v['occupancy_pct'] / 100.0
+
+    # Staff charged to this project: pay comes straight from the payroll roster
+    staff_rows, staff_yearly = [], 0.0
+    for emp in Employee.query.order_by(Employee.full_name.asc()).all():
+        if emp.is_active is False and emp.id not in v['staff_ids']:
+            continue
+        monthly_pay = get_effective_monthly_salary(emp, today.year, today.month) if emp.is_active is not False else 0.0
+        picked = emp.id in v['staff_ids']
+        if picked:
+            staff_yearly += monthly_pay * 12
+        staff_rows.append({'id': emp.id, 'name': emp.full_name, 'job_title': emp.job_title or '',
+                           'monthly_salary': monthly_pay, 'selected': picked, 'active': emp.is_active is not False})
+
+    # Investors on this project who are paid a yearly rate
+    investor_by_year = [0.0] * RETURNS_HORIZON
+    investor_count = 0
+    for inv in InvestorProfile.query.filter_by(property_id=prop.id).all():
+        if (inv.investment_type or 'DEBT').upper() != 'DEBT':
+            continue
+        yearly = float(inv.investment_amount or 0) * float(inv.roi_rate or 0) / 100.0
+        if yearly <= 0:
+            continue
+        investor_count += 1
+        years_left = RETURNS_HORIZON
+        if inv.investment_term_years:
+            gone = (today - inv.investment_date).days // 365 if inv.investment_date else 0
+            years_left = max(int(inv.investment_term_years) - max(gone, 0), 0)
+        for n in range(min(years_left, RETURNS_HORIZON)):
+            investor_by_year[n] += yearly
+
+    result = _returns_project(income_y1, capital, staff_yearly, investor_by_year, v)
+
+    # Turn "income needed" into a price the CEO can act on
+    def _as_price(income):
+        if income is None:
+            return None
+        if is_shortlet:
+            return round(income / nights_year) if nights_year > 0 else None
+        let_rooms = rooms * v['occupancy_pct'] / 100.0
+        return round(income / let_rooms) if let_rooms > 0 else None
+
+    # What really happened, year by year, from the records
+    by_year = defaultdict(lambda: {'collected': 0.0, 'repairs': 0.0, 'staff_paid': 0.0})
+    rooms_let_now = 0
+    if is_shortlet:
+        for bk in ShortletBooking.query.filter(ShortletBooking.property_id == prop.id).all():
+            if bk.received_on:
+                by_year[bk.received_on.year]['collected'] += (bk.amount_received or 0) + (bk.caution_kept or 0)
+    else:
+        type_ids = [u.id for u in PropertyUnitType.query.filter_by(property_id=prop.id).all()]
+        match = Tenant.property_name.ilike(f'%{prop.title}%')
+        if type_ids:
+            match = db.or_(match, Tenant.unit_type_id.in_(type_ids))
+        tenants = Tenant.query.filter(match).all()
+        rooms_let_now = sum(1 for t in tenants if (t.status or 'active') == 'active')
+        tenant_ids = [t.id for t in tenants]
+        if tenant_ids:
+            for pay in PaymentRecord.query.filter(
+                    PaymentRecord.tenant_id.in_(tenant_ids),
+                    db.or_(PaymentRecord.payment_type != 'caution', PaymentRecord.payment_type.is_(None))).all():
+                if pay.payment_date:
+                    by_year[pay.payment_date.year]['collected'] += pay.amount or 0
+    for rec in MaintenanceRecord.query.filter(MaintenanceRecord.property_id == prop.id).all():
+        if rec.maintenance_date:
+            by_year[rec.maintenance_date.year]['repairs'] += rec.cost or 0
+    if v['staff_ids']:
+        for pay in PayrollPayment.query.filter(PayrollPayment.employee_id.in_(v['staff_ids'])).all():
+            by_year[pay.period_year]['staff_paid'] += pay.amount or 0
+    actual_years, real_kept_total = [], 0.0
+    for yr in sorted(by_year):
+        row = by_year[yr]
+        commission = row['collected'] * v['commission_pct'] / 100.0
+        kept = row['collected'] - commission - row['repairs'] - row['staff_paid']
+        real_kept_total += kept
+        actual_years.append({'year': yr, 'collected': round(row['collected']), 'commission': round(commission),
+                             'repairs': round(row['repairs']), 'staff_paid': round(row['staff_paid']),
+                             'kept': round(kept), 'in_progress': yr == today.year})
+
+    return {
+        'property': {'id': prop.id, 'title': prop.title, 'is_shortlet': is_shortlet},
+        'values': v,
+        'saved': plan is not None,
+        'capital': {'spent': round(spent), 'extra': round(v['extra_capital']), 'total': round(capital)},
+        'income': {'rooms': rooms, 'full_rent': round(full_rent), 'nightly': nightly,
+                   'nights_year': round(nights_year), 'year1': round(income_y1),
+                   'rooms_let_now': rooms_let_now,
+                   'let_now_pct': round(rooms_let_now * 100.0 / rooms) if rooms else None,
+                   'unit_types': [{'name': u.name, 'annual_price': float(u.annual_price or 0),
+                                   'total_count': int(u.total_count or 0)} for u in unit_types]},
+        'staff': staff_rows, 'staff_yearly': round(staff_yearly), 'investor_count': investor_count,
+        'result': result,
+        'price_even': _as_price(result['need_income_even']),
+        'price_target': _as_price(result['need_income_target']),
+        'actual': {'years': actual_years, 'kept_total': round(real_kept_total),
+                   'still_to_recover': round(max(capital - real_kept_total, 0))},
+    }
+
+
+def _returns_guard():
+    admin = get_current_admin()
+    if not admin or not admin.is_active or not admin_has_any_role(admin, *RETURNS_ACCESS_ROLES):
+        return None
+    return admin
+
+
+@app.route('/admin/api/returns', methods=['GET', 'POST'])
+@login_required
+def admin_project_returns():
+    """GET = saved figures for a project. POST = the same sums with what-if values, nothing saved."""
+    try:
+        admin = _returns_guard()
+        if not admin:
+            return jsonify({"success": False, "message": "Returns are limited to the CEO and Accountant"}), 403
+        body = (request.get_json(silent=True) or {}) if request.method == 'POST' else {}
+        props = Property.query.order_by(Property.created_at.asc()).all()
+        prop_id = body.get('property_id') or request.args.get('property_id', type=int)
+        prop = None
+        if prop_id:
+            try:
+                prop = Property.query.get(int(prop_id))
+            except (TypeError, ValueError):
+                prop = None
+        if prop is None and props:
+            prop = props[0]
+        if prop is None:
+            return jsonify({"success": True, "properties": [], "data": None, "can_edit": False})
+        overrides = body.get('values') if isinstance(body.get('values'), dict) else None
+        return jsonify({
+            'success': True,
+            'can_edit': admin_has_any_role(admin, 'CEO'),
+            'properties': [{'id': p.id, 'title': p.title, 'property_type': p.property_type} for p in props],
+            'data': _returns_build(prop, overrides),
+        })
+    except Exception as e:
+        logger.error(f"Project returns error: {e}")
+        return jsonify({"success": False, "message": "Could not work out the returns"}), 500
+
+
+@app.route('/admin/api/returns/<int:property_id>', methods=['PUT'])
+@login_required
+def admin_project_returns_save(property_id):
+    try:
+        admin = _returns_guard()
+        if not admin or not admin_has_any_role(admin, 'CEO'):
+            return jsonify({"success": False, "message": "Only the CEO can save these figures"}), 403
+        prop = Property.query.get(property_id)
+        if not prop:
+            return jsonify({"success": False, "message": "Project not found"}), 404
+        data = request.get_json(silent=True) or {}
+        plan = ProjectReturnPlan.query.filter_by(property_id=prop.id).first()
+        v = _returns_values(plan, data.get('values') if isinstance(data.get('values'), dict) else {})
+        if plan is None:
+            plan = ProjectReturnPlan(property_id=prop.id)
+            db.session.add(plan)
+        for key in RETURNS_FIELDS:
+            setattr(plan, key, v[key])
+        plan.staff_ids = v['staff_ids']
+        db.session.commit()
+        return jsonify({"success": True, "message": "Figures saved.", "data": _returns_build(prop)})
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"Project returns save error: {e}")
+        return jsonify({"success": False, "message": "Could not save the figures"}), 500
 
 
 @app.route('/admin/api/payroll/staff', methods=['GET', 'POST'])
@@ -8698,6 +9049,284 @@ SHORTLET_PANEL_JS = """
         }
 """
 
+RETURNS_PANEL_HTML = """
+<div class="flex items-start justify-between gap-4 mb-4 flex-wrap">
+    <div>
+        <h2 class="text-xl font-semibold text-white">Returns and Payback</h2>
+        <p class="text-xs text-gray-400 mt-1 max-w-2xl">What a project brings in each year, what goes out, what the company keeps, and how long until the capital is earned back. Rent, capital spent and staff pay are read live from Unit Types, Capital Calculation and Payroll, so this moves when they change.</p>
+    </div>
+    <div class="flex gap-2 items-center flex-wrap">
+        <select id="rtProperty" onchange="loadReturns(this.value)" class="px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white min-w-[200px]"></select>
+        <button id="rtSaveBtn" onclick="rtSave()" class="hidden bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium py-2 px-4 rounded-lg">Save figures</button>
+    </div>
+</div>
+<p id="rtNotice" class="hidden text-xs text-amber-200 bg-amber-900/30 border border-amber-700/40 rounded-lg px-3 py-2 mb-4"></p>
+
+<div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
+    <div class="bg-gray-800 border border-gray-700 rounded-xl p-4 min-w-0">
+        <p class="text-[11px] text-gray-400 uppercase tracking-wide truncate">Capital to earn back</p>
+        <p id="rtTileCapital" class="text-xl font-bold text-white mt-1 truncate">-</p>
+        <p id="rtTileCapitalSub" class="text-[11px] text-gray-500 mt-0.5 truncate">&nbsp;</p>
+    </div>
+    <div class="bg-gray-800 border border-gray-700 rounded-xl p-4 min-w-0">
+        <p class="text-[11px] text-gray-400 uppercase tracking-wide truncate">Company keeps, year 1</p>
+        <p id="rtTileKept" class="text-xl font-bold text-emerald-300 mt-1 truncate">-</p>
+        <p id="rtTileKeptSub" class="text-[11px] text-gray-500 mt-0.5 truncate">&nbsp;</p>
+    </div>
+    <div class="bg-gray-800 border border-gray-700 rounded-xl p-4 min-w-0">
+        <p class="text-[11px] text-gray-400 uppercase tracking-wide truncate">Capital earned back in</p>
+        <p id="rtTilePayback" class="text-xl font-bold text-white mt-1 truncate">-</p>
+        <p id="rtTilePaybackSub" class="text-[11px] text-gray-500 mt-0.5 truncate">&nbsp;</p>
+    </div>
+    <div class="bg-gray-800 border border-gray-700 rounded-xl p-4 min-w-0">
+        <p class="text-[11px] text-gray-400 uppercase tracking-wide truncate">Yearly return on capital</p>
+        <p id="rtTileReturn" class="text-xl font-bold text-white mt-1 truncate">-</p>
+        <p class="text-[11px] text-gray-500 mt-0.5 truncate">Year 1 kept, as a share of capital</p>
+    </div>
+</div>
+
+<div class="grid grid-cols-1 xl:grid-cols-2 gap-4 mb-5">
+    <div class="bg-gray-800 border border-gray-700 rounded-xl p-4">
+        <h3 class="text-sm font-semibold text-white">Where one year of money goes</h3>
+        <p class="text-[11px] text-gray-500 mt-0.5 mb-3">Year 1, at the figures on this page.</p>
+        <div id="rtWaterfall" class="text-sm"></div>
+    </div>
+    <div class="bg-gray-800 border border-gray-700 rounded-xl p-4">
+        <h3 class="text-sm font-semibold text-white">The price we need</h3>
+        <p class="text-[11px] text-gray-500 mt-0.5 mb-3">Worked backwards from the costs and the capital.</p>
+        <div id="rtPrices" class="text-sm"></div>
+        <div class="border-t border-gray-700 mt-4 pt-3">
+            <h3 class="text-sm font-semibold text-white">What really happened, from the records</h3>
+            <p class="text-[11px] text-gray-500 mt-0.5">Money collected, less commission, maintenance spent and pay to the ticked staff. It fills in by itself as payments are recorded.</p>
+            <div id="rtActual" class="text-sm mt-2"></div>
+        </div>
+    </div>
+</div>
+
+<div class="bg-gray-800 border border-gray-700 rounded-xl p-4 mb-5">
+    <h3 class="text-sm font-semibold text-white">Adjust the figures</h3>
+    <p id="rtAdjustHint" class="text-[11px] text-gray-500 mt-0.5 mb-3">Change any figure and everything on this page recalculates.</p>
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div class="rt-rental"><label class="block text-[11px] text-gray-400 mb-1">Rooms let (% of all rooms)</label><input id="rtOccupancy" type="number" min="0" max="100" step="5" oninput="rtChanged()" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+        <div class="rt-shortlet"><label class="block text-[11px] text-gray-400 mb-1">Nights booked per month</label><input id="rtNights" type="number" min="0" max="31" step="1" oninput="rtChanged()" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+        <div><label class="block text-[11px] text-gray-400 mb-1">Commission (% inside the price)</label><input id="rtCommission" type="number" min="0" max="100" step="0.5" oninput="rtChanged()" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+        <div><label class="block text-[11px] text-gray-400 mb-1">Repairs reserve (% of income)</label><input id="rtReserve" type="number" min="0" max="100" step="0.5" oninput="rtChanged()" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+        <div><label class="block text-[11px] text-gray-400 mb-1">Other running costs per year (NGN)</label><input id="rtOther" type="number" min="0" step="10000" oninput="rtChanged()" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+        <div><label class="block text-[11px] text-gray-400 mb-1">Price change each year (%)</label><input id="rtRentChange" type="number" min="-50" max="100" step="1" oninput="rtChanged()" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+        <div><label class="block text-[11px] text-gray-400 mb-1">Cost change each year (%)</label><input id="rtCostChange" type="number" min="-50" max="100" step="1" oninput="rtChanged()" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+        <div><label class="block text-[11px] text-gray-400 mb-1">Capital not under expenses (NGN)</label><input id="rtExtraCapital" type="number" min="0" step="100000" oninput="rtChanged()" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+        <div><label class="block text-[11px] text-gray-400 mb-1">Want capital back within (years)</label><input id="rtTarget" type="number" min="1" max="40" step="1" oninput="rtChanged()" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+        <div><label class="block text-[11px] text-gray-400 mb-1">Loan or mortgage amount (NGN)</label><input id="rtLoanAmount" type="number" min="0" step="100000" oninput="rtChanged()" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+        <div><label class="block text-[11px] text-gray-400 mb-1">Loan interest per year (%)</label><input id="rtLoanRate" type="number" min="0" max="100" step="0.25" oninput="rtChanged()" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+        <div><label class="block text-[11px] text-gray-400 mb-1">Loan length (years)</label><input id="rtLoanYears" type="number" min="0" max="40" step="1" oninput="rtChanged()" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+        <div><label class="block text-[11px] text-gray-400 mb-1">Or: repayment you want per month (NGN)</label><input id="rtLoanMonthly" type="number" min="0" step="10000" oninput="rtChanged()" placeholder="0 = work it out from the length" class="w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded-lg text-sm text-white"></div>
+    </div>
+    <p id="rtIncomeNote" class="text-[11px] text-gray-500 mt-3"></p>
+    <p id="rtLoanNote" class="text-[11px] text-gray-500 mt-1"></p>
+    <div class="border-t border-gray-700 mt-4 pt-3">
+        <p class="text-xs font-semibold text-white">Staff paid from this project</p>
+        <p class="text-[11px] text-gray-500 mb-2">Tick the people whose pay this project carries (security, cleaner, caretaker). Their pay comes from Payroll: when a salary changes there, it changes here.</p>
+        <div id="rtStaff" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2"></div>
+    </div>
+</div>
+
+<div class="bg-gray-800 border border-gray-700 rounded-xl p-4">
+    <h3 class="text-sm font-semibold text-white mb-3">Year by year</h3>
+    <div class="overflow-x-auto"><table class="w-full text-xs text-left">
+        <thead><tr class="text-gray-400 border-b border-gray-700">
+            <th class="py-2 pr-3">Year</th><th class="py-2 pr-3 text-right">Income</th><th class="py-2 pr-3 text-right">Goes out</th>
+            <th class="py-2 pr-3 text-right">Company keeps</th><th class="py-2 pr-3 text-right">Kept so far</th><th class="py-2 text-right">Capital still to earn back</th>
+        </tr></thead>
+        <tbody id="rtYears"></tbody>
+    </table></div>
+</div>
+"""
+
+RETURNS_PANEL_JS = """
+        // ===== RETURNS AND PAYBACK PANEL (shared: CEO / Accountant). Uses slFetch, slNaira, slEsc from the shortlet panel =====
+        let _rtData = null, _rtCanEdit = false, _rtTimer = null, _rtSeq = 0;
+        const RT_FIELDS = { rtOccupancy: 'occupancy_pct', rtNights: 'nights_per_month', rtCommission: 'commission_pct', rtReserve: 'reserve_pct',
+            rtOther: 'other_yearly_costs', rtRentChange: 'rent_change_pct', rtCostChange: 'cost_change_pct', rtExtraCapital: 'extra_capital',
+            rtTarget: 'target_years', rtLoanAmount: 'loan_amount', rtLoanRate: 'loan_rate_pct', rtLoanYears: 'loan_years', rtLoanMonthly: 'loan_monthly' };
+
+        const rtMoney = v => (Number(v || 0) < 0 ? '-' : '') + slNaira(Math.abs(Number(v || 0)));
+
+        function rtSpan(years) {
+            if (years == null) return 'Not within 40 years';
+            const y = Math.floor(years), m = Math.round((years - y) * 12);
+            const parts = [];
+            if (y) parts.push(y + (y === 1 ? ' year' : ' years'));
+            if (m) parts.push(m + (m === 1 ? ' month' : ' months'));
+            return parts.length ? parts.join(' ') : 'Under 1 month';
+        }
+
+        async function loadReturns(propertyId) {
+            const sel = document.getElementById('rtProperty');
+            if (!sel) return;
+            try {
+                const res = await slFetch('/admin/api/returns' + (propertyId ? '?property_id=' + encodeURIComponent(propertyId) : ''));
+                _rtCanEdit = !!res.can_edit;
+                _rtData = res.data;
+                sel.innerHTML = (res.properties || []).map(p => `<option value="${p.id}">${slEsc(p.title)}</option>`).join('');
+                if (_rtData) sel.value = String(_rtData.property.id);
+                rtRender(true);
+            } catch (e) {
+                rtNotice(e.message || 'Could not work out the returns');
+            }
+        }
+
+        function rtNotice(text) {
+            const el = document.getElementById('rtNotice');
+            if (!el) return;
+            el.textContent = text || '';
+            el.classList.toggle('hidden', !text);
+        }
+
+        function rtCollect() {
+            const values = {};
+            Object.keys(RT_FIELDS).forEach(id => { const el = document.getElementById(id); if (el) values[RT_FIELDS[id]] = el.value; });
+            values.staff_ids = Array.from(document.querySelectorAll('#rtStaff input[type=checkbox]:checked')).map(c => Number(c.value));
+            return values;
+        }
+
+        function rtUseLetNow() {
+            const el = document.getElementById('rtOccupancy');
+            if (!el || !_rtData) return;
+            el.value = _rtData.income.let_now_pct || 0;
+            rtChanged();
+        }
+
+        function rtChanged() {
+            if (!_rtData) return;
+            clearTimeout(_rtTimer);
+            _rtTimer = setTimeout(async () => {
+                const seq = ++_rtSeq;
+                try {
+                    const res = await slFetch('/admin/api/returns', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ property_id: _rtData.property.id, values: rtCollect() }) });
+                    if (seq !== _rtSeq) return;
+                    _rtData = res.data;
+                    rtRender(false);
+                    const hint = document.getElementById('rtAdjustHint');
+                    if (hint) hint.textContent = _rtCanEdit ? 'Not saved yet. Tap Save figures to keep these numbers.' : 'This is a what-if. Only the CEO can save the figures.';
+                } catch (e) { rtNotice(e.message || 'Could not recalculate'); }
+            }, 250);
+        }
+
+        async function rtSave() {
+            if (!_rtData) return;
+            try {
+                const res = await slFetch('/admin/api/returns/' + _rtData.property.id, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ values: rtCollect() }) });
+                _rtData = res.data;
+                rtRender(true);
+                if (window.bwToast) bwToast(res.message || 'Figures saved.', 'success');
+            } catch (e) {
+                if (window.bwToast) bwToast(e.message || 'Could not save the figures', 'error'); else rtNotice(e.message);
+            }
+        }
+
+        function rtRender(fillInputs) {
+            const d = _rtData;
+            const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+            const html = (id, v) => { const el = document.getElementById(id); if (el) el.innerHTML = v; };
+            document.getElementById('rtSaveBtn')?.classList.toggle('hidden', !_rtCanEdit || !d);
+            if (!d) { rtNotice('No project is listed yet. Add one under Properties first.'); return; }
+            const v = d.values || {}, r = d.result || {}, y1 = r.year1 || {}, inc = d.income || {}, cap = d.capital || {}, shortlet = !!d.property.is_shortlet;
+            document.querySelectorAll('.rt-rental').forEach(el => el.classList.toggle('hidden', shortlet));
+            document.querySelectorAll('.rt-shortlet').forEach(el => el.classList.toggle('hidden', !shortlet));
+            if (fillInputs) {
+                Object.keys(RT_FIELDS).forEach(id => { const el = document.getElementById(id); if (el) el.value = v[RT_FIELDS[id]] == null ? '' : v[RT_FIELDS[id]]; });
+                set('rtAdjustHint', d.saved ? 'Change any figure and everything on this page recalculates.' : 'These are starting figures. Change them to match the project, then save.');
+                html('rtStaff', (d.staff || []).length ? d.staff.map(s => `
+                    <label class="flex items-center gap-2 bg-gray-900/40 border border-gray-700 rounded-lg px-3 py-2 text-xs text-gray-200">
+                        <input type="checkbox" value="${s.id}" ${s.selected ? 'checked' : ''} onchange="rtChanged()">
+                        <span class="min-w-0 flex-1 truncate">${slEsc(s.name)}${s.job_title ? ' (' + slEsc(s.job_title) + ')' : ''}${s.active ? '' : ' (left)'}</span>
+                        <span class="text-gray-400 flex-shrink-0">${slNaira(s.monthly_salary)}/mo</span>
+                    </label>`).join('') : '<p class="text-xs text-gray-500">No staff on the payroll roster yet. Add them under Payroll.</p>');
+            }
+
+            let notice = '';
+            if (shortlet && !inc.nightly) notice = 'No nightly rate is set on this home yet. Set it under Properties and the income will appear here.';
+            if (!shortlet && !inc.full_rent) notice = 'No yearly rent is set for this project yet. Set the price and number of rooms under Unit Types and the income will appear here.';
+            if (!notice && !cap.total) notice = 'No capital is recorded for this project yet. Record the spend under Capital Calculation, or fill in "Capital not under expenses" below.';
+            rtNotice(notice);
+
+            set('rtTileCapital', slNaira(cap.total));
+            set('rtTileCapitalSub', slNaira(cap.spent) + ' approved expenses' + (cap.extra ? ' + ' + slNaira(cap.extra) + ' other' : ''));
+            set('rtTileKept', rtMoney(y1.kept));
+            const keptEl = document.getElementById('rtTileKept');
+            if (keptEl) keptEl.className = 'text-xl font-bold mt-1 truncate ' + (y1.kept < 0 ? 'text-red-300' : 'text-emerald-300');
+            set('rtTileKeptSub', y1.income ? Math.round(y1.kept * 100 / y1.income) + '% of the ' + slNaira(y1.income) + ' coming in' : 'No income yet');
+            set('rtTilePayback', cap.total ? rtSpan(r.payback_years) : '-');
+            set('rtTilePaybackSub', !cap.total ? 'No capital recorded' : (r.payback_years == null ? 'What is kept never covers the capital' : 'Counting from the first full year of income'));
+            set('rtTileReturn', r.return_pct == null ? '-' : r.return_pct + '%');
+
+            const line = (label, amount, note, strong) => `
+                <div class="flex items-baseline justify-between gap-3 py-1.5 ${strong ? 'border-t border-gray-600 mt-1 pt-2' : ''}">
+                    <div class="min-w-0"><span class="${strong ? 'font-semibold text-white' : 'text-gray-300'}">${label}</span>${note ? `<span class="block text-[11px] text-gray-500">${note}</span>` : ''}</div>
+                    <span class="flex-shrink-0 ${strong ? 'font-bold ' + (amount < 0 ? 'text-red-300' : 'text-emerald-300') : 'text-gray-200'}">${rtMoney(amount)}</span>
+                </div>`;
+            const incomeNote = shortlet
+                ? slNaira(inc.nightly) + ' a night x ' + (inc.nights_year || 0) + ' nights a year'
+                : (inc.rooms || 0) + ' rooms, ' + slNaira(inc.full_rent) + ' when full, ' + (v.occupancy_pct || 0) + '% let';
+            html('rtWaterfall',
+                line('Income', y1.income, incomeNote) +
+                line('Commission', -y1.commission, (v.commission_pct || 0) + '% inside the price, paid every year the customer stays') +
+                line('Staff pay', -y1.staff, (d.staff || []).filter(s => s.selected).map(s => slEsc(s.name)).join(', ') || 'Nobody ticked yet') +
+                line('Other running costs', -y1.other, 'Power, water, internet, levies') +
+                line('Repairs reserve', -y1.reserve, (v.reserve_pct || 0) + '% of income set aside, spent or not') +
+                (y1.loan ? line('Loan repayments', -y1.loan, slNaira(r.loan.monthly) + ' a month' + (r.loan.months ? ' for ' + rtSpan(r.loan.months / 12) : '')) : '') +
+                (y1.investors ? line('Investor payouts', -y1.investors, d.investor_count + (d.investor_count === 1 ? ' investor' : ' investors') + ' on this project') : '') +
+                line('Company keeps', y1.kept, '', true));
+
+            const unit = shortlet ? 'a night' : 'a room per year';
+            const current = shortlet ? inc.nightly : (inc.rooms ? Math.round(inc.full_rent / inc.rooms) : 0);
+            const priceRow = (label, price, note) => `
+                <div class="flex items-baseline justify-between gap-3 py-1.5">
+                    <div class="min-w-0"><span class="text-gray-300">${label}</span><span class="block text-[11px] text-gray-500">${note}</span></div>
+                    <span class="flex-shrink-0 font-semibold ${price != null && current && price > current ? 'text-amber-200' : 'text-gray-100'}">${price == null ? '-' : slNaira(price) + ' ' + unit}</span>
+                </div>`;
+            html('rtPrices',
+                priceRow('Price today', current || null, shortlet ? 'Set on the home under Properties' : 'Average across the unit types') +
+                priceRow('Lowest price that loses no money', d.price_even, 'Covers commission, staff, running costs, reserve and any loan. Nothing left over.') +
+                priceRow('Price to have the capital back in ' + (r.target_years || 0) + ' years', d.price_target, shortlet ? 'At ' + (v.nights_per_month || 0) + ' nights a month' : 'At ' + (v.occupancy_pct || 0) + '% of rooms let'));
+
+            const a = d.actual || {}, ay = a.years || [];
+            html('rtActual', ay.length ? `
+                <div class="overflow-x-auto"><table class="w-full text-xs text-left">
+                    <thead><tr class="text-gray-400 border-b border-gray-700"><th class="py-1.5 pr-3">Year</th><th class="py-1.5 pr-3 text-right">Collected</th><th class="py-1.5 pr-3 text-right">Commission</th><th class="py-1.5 pr-3 text-right">Maintenance</th><th class="py-1.5 pr-3 text-right">Staff paid</th><th class="py-1.5 text-right">Company kept</th></tr></thead>
+                    <tbody>${ay.map(y => `<tr class="border-b border-gray-700/60 text-gray-200"><td class="py-1.5 pr-3">${y.year}${y.in_progress ? ' (so far)' : ''}</td><td class="py-1.5 pr-3 text-right">${slNaira(y.collected)}</td><td class="py-1.5 pr-3 text-right">${slNaira(y.commission)}</td><td class="py-1.5 pr-3 text-right">${slNaira(y.repairs)}</td><td class="py-1.5 pr-3 text-right">${slNaira(y.staff_paid)}</td><td class="py-1.5 text-right ${y.kept < 0 ? 'text-red-300' : 'text-emerald-300'}">${rtMoney(y.kept)}</td></tr>`).join('')}</tbody>
+                </table></div>
+                <p class="text-xs text-gray-300 mt-2">Really earned back so far: <span class="font-semibold text-white">${rtMoney(a.kept_total)}</span>${cap.total ? ' of ' + slNaira(cap.total) + '. Still to earn back: <span class="font-semibold text-white">' + slNaira(a.still_to_recover) + '</span>' : ''}</p>`
+                : '<p class="text-xs text-gray-500">Nothing recorded yet. Once rent, bookings, maintenance and pay are recorded, each year appears here.</p>');
+
+            const letNow = !shortlet && inc.rooms ? ' Right now ' + (inc.rooms_let_now || 0) + ' of ' + inc.rooms + ' rooms are let (' + (inc.let_now_pct || 0) + '%).' : '';
+            html('rtIncomeNote', (shortlet ? 'Income uses the nightly rate set on the home under Properties.' : 'Income uses the yearly price and room count under Unit Types. Caution fees are never counted: they are refundable.' + letNow)
+                + (letNow && inc.let_now_pct !== v.occupancy_pct ? ' <button type="button" onclick="rtUseLetNow()" class="text-sky-300 hover:text-sky-200 underline">Use ' + (inc.let_now_pct || 0) + '%</button>' : ''));
+            const ln = r.loan || {};
+            const lnLen = ln.months ? rtSpan(ln.months / 12) : '';
+            set('rtLoanNote', !ln.monthly ? '' : (ln.never
+                ? 'Warning: ' + slNaira(ln.monthly) + ' a month does not cover the interest alone (' + slNaira(ln.interest_only) + ' a month), so this loan would never be paid off. Raise the repayment or get a lower rate.'
+                : 'Loan: ' + slNaira(ln.monthly) + ' a month for ' + lnLen + ', ' + slNaira(ln.total) + ' repaid in all, of which ' + slNaira(ln.interest) + ' is interest.'));
+            const loanEl = document.getElementById('rtLoanNote');
+            if (loanEl) loanEl.className = 'text-[11px] mt-1 ' + (ln.never ? 'text-red-300' : 'text-gray-500');
+
+            const years = r.years || [];
+            const show = Math.min(Math.max(10, Math.ceil(r.payback_years || 0) + 1, Math.ceil(((r.loan || {}).months || 0) / 12) + 1), 25);
+            html('rtYears', years.slice(0, show).map(y => {
+                const out = y.income - y.kept;
+                const done = cap.total && y.still_to_recover === 0;
+                return `<tr class="border-b border-gray-700/60 ${done ? 'text-emerald-200' : 'text-gray-200'}">
+                    <td class="py-1.5 pr-3">${y.year}</td><td class="py-1.5 pr-3 text-right">${slNaira(y.income)}</td>
+                    <td class="py-1.5 pr-3 text-right">${slNaira(out)}</td>
+                    <td class="py-1.5 pr-3 text-right ${y.kept < 0 ? 'text-red-300' : ''}">${rtMoney(y.kept)}</td>
+                    <td class="py-1.5 pr-3 text-right">${rtMoney(y.kept_so_far)}</td>
+                    <td class="py-1.5 text-right">${done ? 'Earned back' : slNaira(y.still_to_recover)}</td></tr>`;
+            }).join(''));
+        }
+"""
+
 PAYROLL_PANEL_HTML = """
 <div class="flex items-start justify-between gap-4 mb-4 flex-wrap">
     <div>
@@ -9069,9 +9698,9 @@ PAYROLL_PANEL_JS = """
                 const linesToggle = hasLines ? `<button onclick="document.getElementById('${linesId}').classList.toggle('hidden')" class="text-[11px] text-blue-400 hover:text-blue-300 ml-1" title="Show commission breakdown">[${r.commission_lines.length}]</button>` : '';
                 const histToggle = hasHistory ? `<button onclick="document.getElementById('${histId}').classList.toggle('hidden')" class="text-[11px] text-blue-400 hover:text-blue-300 ml-1" title="Show payments this month">[${r.payment_history.length}]</button>` : '';
                 const linesRow = hasLines ? `<tr id="${linesId}" class="hidden"><td colspan="8" class="bg-gray-900/40 px-4 py-3">
-                        <p class="text-xs text-gray-400 mb-2">Commission breakdown. Yearly Rent on the tenant is the gross total (base + 10% markup). The staff member earns the markup.</p>
-                        <table class="w-full text-xs"><thead><tr class="text-gray-500"><th class="text-left py-1">Tenant</th><th class="text-left py-1">Unit</th><th class="text-right py-1">Tenant Pays</th><th class="text-right py-1">Base</th><th class="text-right py-1">Commission</th></tr></thead>
-                        <tbody>${r.commission_lines.map(l => `<tr class="border-t border-gray-700/40"><td class="py-1 text-gray-300">${prEsc(l.tenant_name)}</td><td class="py-1 text-gray-400">${prEsc(l.unit_number || '-')}</td><td class="py-1 text-right text-gray-300">${prFmt(l.annual_rent)}</td><td class="py-1 text-right text-emerald-400">${prFmt(l.base_rent)}</td><td class="py-1 text-right text-amber-400">${prFmt(l.commission)}</td></tr>`).join('')}</tbody></table></td></tr>` : '';
+                        <p class="text-xs text-gray-400 mb-2">Commission breakdown. The staff member earns 10% of the yearly price the tenant pays: in the first year, and again each year the tenant renews.</p>
+                        <table class="w-full text-xs"><thead><tr class="text-gray-500"><th class="text-left py-1">Tenant</th><th class="text-left py-1">Unit</th><th class="text-right py-1">Tenant Pays</th><th class="text-right py-1">Company Keeps</th><th class="text-right py-1">Commission</th></tr></thead>
+                        <tbody>${r.commission_lines.map(l => `<tr class="border-t border-gray-700/40"><td class="py-1 text-gray-300">${prEsc(l.tenant_name)}${l.is_renewal ? ' <span class="text-[10px] text-amber-300">(renewal, year ' + l.lease_year + ')</span>' : ''}</td><td class="py-1 text-gray-400">${prEsc(l.unit_number || '-')}</td><td class="py-1 text-right text-gray-300">${prFmt(l.annual_rent)}</td><td class="py-1 text-right text-emerald-400">${prFmt(l.base_rent)}</td><td class="py-1 text-right text-amber-400">${prFmt(l.commission)}</td></tr>`).join('')}</tbody></table></td></tr>` : '';
                 const histRow = hasHistory ? `<tr id="${histId}" class="hidden"><td colspan="8" class="bg-gray-900/40 px-4 py-3">
                         <table class="w-full text-xs"><thead><tr class="text-gray-500"><th class="text-left py-1">Paid On</th><th class="text-left py-1">Type</th><th class="text-right py-1">Amount</th><th class="text-left py-1 pl-3">Notes</th><th class="text-left py-1">By</th><th class="text-left py-1 pl-3">Actions</th></tr></thead>
                         <tbody>${r.payment_history.map(p => prPaymentRowHtml(p, false)).join('')}</tbody></table></td></tr>` : '';
@@ -9688,6 +10317,9 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
             <button onclick="showSection('shortletSection')" class="ceo-nav-btn sb-item w-full px-3 py-2.5 rounded-lg flex items-center gap-3 text-sm text-left">
                 <i class="fas fa-umbrella-beach w-5 text-center flex-shrink-0"></i><span class="sb-label">Shortlet (Airbnb)</span>
             </button>
+            <button onclick="showSection('returnsSection')" class="ceo-nav-btn sb-item w-full px-3 py-2.5 rounded-lg flex items-center gap-3 text-sm text-left">
+                <i class="fas fa-coins w-5 text-center flex-shrink-0"></i><span class="sb-label">Returns and Payback</span>
+            </button>
             <button onclick="showSection('payrollSection')" class="ceo-nav-btn sb-item w-full px-3 py-2.5 rounded-lg flex items-center gap-3 text-sm text-left">
                 <i class="fas fa-hand-holding-usd w-5 text-center flex-shrink-0"></i><span class="sb-label">Payroll</span>
             </button>
@@ -9981,6 +10613,11 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
         <!-- SHORTLET SECTION (shared panel, see SHORTLET_PANEL_HTML) -->
         <section id="shortletSection" class="mb-8 hidden">
 """ + SHORTLET_PANEL_HTML + """
+        </section>
+
+        <!-- RETURNS SECTION (shared panel, see RETURNS_PANEL_HTML) -->
+        <section id="returnsSection" class="mb-8 hidden">
+""" + RETURNS_PANEL_HTML + """
         </section>
 
         <!-- APPROVALS SECTION -->
@@ -12322,7 +12959,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
 
         // ===== CEO SECTION NAVIGATION =====
         function showSection(sectionId, skipCollapse = false) {
-            const sections = ['overviewSection','tenantsSection','unitTypesSection','paymentsSection','signaturesSection','accountsSection','payrollSection','shortletSection','approvalsSection','investorsSection','propertiesSection','constructionSection','capitalSection','maintenanceSection','contentSection','teamSection','inquiriesSection2','propertiesTableSection','contractsSection','residentTermsSection'];
+            const sections = ['overviewSection','tenantsSection','unitTypesSection','paymentsSection','signaturesSection','accountsSection','payrollSection','shortletSection','returnsSection','approvalsSection','investorsSection','propertiesSection','constructionSection','capitalSection','maintenanceSection','contentSection','teamSection','inquiriesSection2','propertiesTableSection','contractsSection','residentTermsSection'];
             sections.forEach(id => {
                 const el = document.getElementById(id);
                 if (el) el.classList.add('hidden');
@@ -12338,6 +12975,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
             if (sectionId === 'accountsSection') { loadAccounts(); loadInvestorAccountOptions(); loadResetRequests(); }
             if (sectionId === 'payrollSection') { loadPayroll(); }
             if (sectionId === 'shortletSection') { loadShortlet(); }
+            if (sectionId === 'returnsSection') { loadReturns(); }
             if (sectionId === 'approvalsSection') { loadApprovals(); }
             if (sectionId === 'investorsSection') { loadInvestors(); loadInvestorAccountOptions(); loadInvestorPropertyDropdowns(); }
             if (sectionId === 'tenantsSection') { loadTenants(); tnPopulatePropertyDropdown(); tnUtRefreshForProperty(); fillServicedBySelect(document.getElementById('tnServicedBy')); }
@@ -13678,7 +14316,7 @@ ENHANCED_ADMIN_DASHBOARD_TEMPLATE = """
 
         window.PR_IS_CEO = true;
         window.PR_USER_NAME = {{ user_name | tojson }};
-""" + PAYROLL_PANEL_JS + SHORTLET_PANEL_JS + """
+""" + PAYROLL_PANEL_JS + SHORTLET_PANEL_JS + RETURNS_PANEL_JS + """
 
         // ===== SIGNUP APPROVALS =====
         const APPROVAL_ROLE_COLORS = { INVESTOR:'bg-emerald-700', MANAGER:'bg-blue-700', ACCOUNTANT:'bg-green-700', REALTOR:'bg-amber-700', PA:'bg-purple-700' };
@@ -14675,6 +15313,7 @@ ROLE_DASHBOARD_TEMPLATE = """
                 {label:'Project Expenses', icon:'fa-receipt', scroll:'accBlockExpenses'},
                 {label:'Rent Roll', icon:'fa-list', scroll:'accBlockRentRoll'},
                 {label:'Shortlet (Airbnb)', icon:'fa-umbrella-beach', panel:'shortletPanelSection'},
+                {label:'Returns and Payback', icon:'fa-coins', panel:'returnsPanelSection'},
                 {label:'Payroll', icon:'fa-hand-holding-usd', panel:'payrollPanelSection'},
             ],
             REALTOR: [
@@ -14760,7 +15399,7 @@ ROLE_DASHBOARD_TEMPLATE = """
         function navTo(role, idx) {
             const it = (ROLE_NAV[role] || [])[idx];
             if (!it) return;
-            const SHARED_PANELS = ['payrollPanelSection', 'shortletPanelSection'];
+            const SHARED_PANELS = ['payrollPanelSection', 'shortletPanelSection', 'returnsPanelSection'];
             const titleEl = document.getElementById('portalTitle');
             SHARED_PANELS.forEach(id => document.getElementById(id)?.classList.add('hidden'));
             if (it.panel) {
@@ -14769,6 +15408,7 @@ ROLE_DASHBOARD_TEMPLATE = """
                 if (titleEl) titleEl.textContent = it.label;
                 if (it.panel === 'payrollPanelSection' && typeof loadPayroll === 'function') loadPayroll();
                 if (it.panel === 'shortletPanelSection' && typeof loadShortlet === 'function') loadShortlet();
+                if (it.panel === 'returnsPanelSection' && typeof loadReturns === 'function') loadReturns();
                 window.scrollTo({top: 0});
             } else {
                 if (activeRole !== role) {
@@ -14793,7 +15433,7 @@ ROLE_DASHBOARD_TEMPLATE = """
 
         window.PR_IS_CEO = false;
         window.PR_USER_NAME = USER_NAME;
-""" + PAYROLL_PANEL_JS + SHORTLET_PANEL_JS + """
+""" + PAYROLL_PANEL_JS + SHORTLET_PANEL_JS + RETURNS_PANEL_JS + """
     </script>
 
     <!-- CONTRACT SIGNING OVERLAY -->
@@ -15857,6 +16497,12 @@ ROLE_DASHBOARD_TEMPLATE = """
         <section id="shortletPanelSection" class="hidden">
 """ + SHORTLET_PANEL_HTML + """
         </section>
+        {% if 'ACCOUNTANT' in all_roles %}
+        <!-- RETURNS (shared panel, see RETURNS_PANEL_HTML) -->
+        <section id="returnsPanelSection" class="hidden">
+""" + RETURNS_PANEL_HTML + """
+        </section>
+        {% endif %}
         {% endif %}
 
     </main>
@@ -15944,6 +16590,7 @@ ROLE_DASHBOARD_TEMPLATE = """
             activeRole = role;
             document.getElementById('payrollPanelSection')?.classList.add('hidden');
             document.getElementById('shortletPanelSection')?.classList.add('hidden');
+            document.getElementById('returnsPanelSection')?.classList.add('hidden');
             ALL_ROLES.forEach(r => {
                 const sec = document.getElementById('roleSection_' + r);
                 if (sec) sec.classList.toggle('hidden', r !== role);
@@ -17282,8 +17929,8 @@ ROLE_DASHBOARD_TEMPLATE = """
                     }
                 }
                 // Commission tracker — real payroll figure for the current month, scoped
-                // to leases THIS realtor serviced. Uses the base+markup model
-                // (commission = gross / 11), the same math the CEO payroll pays on.
+                // to leases THIS realtor serviced: 10% inside the yearly price, first year
+                // and each renewal year, the same math the CEO payroll pays on.
                 const relRC = document.getElementById('rel_rental_comm');
                 const relSC = document.getElementById('rel_sale_comm');
                 const relTC = document.getElementById('rel_total_comm');

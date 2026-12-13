@@ -671,3 +671,120 @@ def test_capital_report_pdf_per_project_and_all_projects(client):
     r = client.get('/admin/capital/report')
     assert r.status_code == 200 and r.data.startswith(b'%PDF') and 'All-Projects' in r.headers['Content-Disposition']
     assert client.get('/admin/capital/report?property_id=999999').status_code == 404
+
+
+def test_project_returns_rental_payback_and_live_salary(client):
+    from app import Property, PropertyUnitType, Employee
+    with flask_app.app_context():
+        create_admin('ret_ceo', role='CEO')
+        create_admin('ret_acc', role='ACCOUNTANT')
+        create_admin('ret_mgr', role='MANAGER')
+        prop = Property(title='Returns Phase 1', description='d', property_type='hostel', location='Malete')
+        db.session.add(prop)
+        db.session.commit()
+        pid = prop.id
+        guard = Employee(full_name='Gate Security', job_title='Security', monthly_salary=30000, is_active=True)
+        db.session.add_all([
+            PropertyUnitType(property_id=pid, name='Ensuite', annual_price=750000, total_count=10, is_active=True),
+            ProjectExpense(property_id=pid, expense_date=date(2025, 1, 5), category='materials', item_name='Build',
+                           amount=64660000, approval_status='approved', is_paid=True),
+            ProjectExpense(property_id=pid, expense_date=date(2025, 1, 6), category='other', item_name='Not approved',
+                           amount=9000000, approval_status='pending'),
+            guard,
+        ])
+        db.session.commit()
+        gid = guard.id
+
+    login(client, 'ret_mgr')
+    assert client.get(f'/admin/api/returns?property_id={pid}').status_code == 403
+    client.post('/admin/logout')
+
+    login(client, 'ret_ceo')
+    saved = client.put(f'/admin/api/returns/{pid}', json={'values': {'staff_ids': [gid]}}, headers=admin_headers(client))
+    assert saved.status_code == 200
+    d = client.get(f'/admin/api/returns?property_id={pid}').get_json()['data']
+    y1 = d['result']['year1']
+    assert d['capital']['total'] == 64660000          # pending expenses are not capital
+    assert (y1['income'], y1['commission'], y1['reserve'], y1['staff']) == (7500000, 750000, 375000, 360000)
+    assert y1['kept'] == 6015000
+    assert d['result']['payback_years'] == 10.7
+    assert d['result']['years'][10]['still_to_recover'] == 0
+
+    # A pay rise on the payroll roster flows through without touching the plan
+    with flask_app.app_context():
+        Employee.query.get(gid).monthly_salary = 40000
+        db.session.commit()
+    d = client.get(f'/admin/api/returns?property_id={pid}').get_json()['data']
+    assert d['result']['year1']['staff'] == 480000 and d['result']['year1']['kept'] == 5895000
+
+    # What-if: nothing is saved by POST
+    what_if = client.post('/admin/api/returns', json={'property_id': pid, 'values': {'occupancy_pct': 50, 'staff_ids': [gid]}},
+                          headers=admin_headers(client)).get_json()['data']
+    assert what_if['result']['year1']['income'] == 3750000
+    assert client.get(f'/admin/api/returns?property_id={pid}').get_json()['data']['values']['occupancy_pct'] == 100
+    client.post('/admin/logout')
+
+    login(client, 'ret_acc')
+    assert client.get(f'/admin/api/returns?property_id={pid}').get_json()['can_edit'] is False
+    assert client.put(f'/admin/api/returns/{pid}', json={'values': {}}, headers=admin_headers(client)).status_code == 403
+
+
+def test_project_returns_shortlet_loan_and_required_nightly_rate(client):
+    from app import Property
+    with flask_app.app_context():
+        create_admin('ret_ceo2', role='CEO')
+        prop = Property(title='Returns Shortlet', description='d', property_type='shortlet', location='Lekki', price=100000)
+        db.session.add(prop)
+        db.session.commit()
+        pid = prop.id
+    login(client, 'ret_ceo2')
+    values = {'nights_per_month': 12, 'extra_capital': 26000000, 'loan_amount': 52000000, 'loan_rate_pct': 20,
+              'loan_years': 10, 'reserve_pct': 5, 'commission_pct': 10, 'target_years': 10}
+    d = client.post('/admin/api/returns', json={'property_id': pid, 'values': values}, headers=admin_headers(client)).get_json()['data']
+    r = d['result']
+    assert r['year1']['income'] == 14400000
+    assert abs(r["loan"]["monthly"] - 1004929) < 5 and r["loan"]["months"] == 120   # 52M at 20% over 10 years
+    assert r['year1']['kept'] == 14400000 - 1440000 - 720000 - r['year1']['loan']
+    assert r['years'][10]['loan'] == 0                        # loan finished after year 10
+    # The break-even nightly rate reproduces a zero year when fed back in
+    assert abs(d['price_even'] * 144 * 0.85 - r['year1']['loan']) < 200
+    assert d['price_target'] > d['price_even']
+
+
+def test_project_returns_fixed_monthly_repayment_and_real_records(client):
+    from app import Property, PropertyUnitType, Tenant, MaintenanceRecord
+    with flask_app.app_context():
+        create_admin('ret_ceo3', role='CEO')
+        home = Property(title='Monthly Shortlet', description='d', property_type='shortlet', location='Lekki', price=100000)
+        block = Property(title='Records Block', description='d', property_type='hostel', location='Malete')
+        db.session.add_all([home, block])
+        db.session.commit()
+        hid, bid = home.id, block.id
+        ut = PropertyUnitType(property_id=bid, name='Ensuite', annual_price=750000, total_count=10, is_active=True)
+        db.session.add(ut)
+        db.session.commit()
+        t = Tenant(name='Ada', property_name='Records Block', unit_number='A1', unit_type_id=ut.id, monthly_rent=750000, status='active')
+        db.session.add(t)
+        db.session.commit()
+        db.session.add_all([
+            PaymentRecord(tenant_id=t.id, tenant_name='Ada', amount=750000, payment_date=date(2025, 3, 1), payment_type='rent'),
+            PaymentRecord(tenant_id=t.id, tenant_name='Ada', amount=50000, payment_date=date(2025, 3, 1), payment_type='caution'),
+            MaintenanceRecord(property_id=bid, maintenance_date=date(2025, 6, 1), title='Pump', cost=40000),
+        ])
+        db.session.commit()
+    login(client, 'ret_ceo3')
+    post = lambda pid, values: client.post('/admin/api/returns', json={'property_id': pid, 'values': values},
+                                           headers=admin_headers(client)).get_json()['data']
+    # 52M at 0% paying 800K a month: 65 months, so 5 full years then 5 months
+    loan = post(hid, {'loan_amount': 52000000, 'loan_monthly': 800000})['result']
+    assert loan['loan']['months'] == 65 and loan['loan']['never'] is False
+    assert loan['years'][0]['loan'] == 9600000 and loan['years'][5]['loan'] == 4000000 and loan['years'][6]['loan'] == 0
+    # At 15% the same repayment takes about 11 years; at 20% it never clears (interest alone is 866,667)
+    assert post(hid, {'loan_amount': 52000000, 'loan_monthly': 800000, 'loan_rate_pct': 15})['result']['loan']['months'] == 135
+    never = post(hid, {'loan_amount': 52000000, 'loan_monthly': 800000, 'loan_rate_pct': 20})['result']['loan']
+    assert never['never'] is True and never['interest_only'] == 866667
+    # Real records: rent counted, caution not, commission and maintenance taken off
+    d = post(bid, {})
+    assert d['income']['rooms_let_now'] == 1 and d['income']['let_now_pct'] == 10
+    row = [y for y in d['actual']['years'] if y['year'] == 2025][0]
+    assert (row['collected'], row['commission'], row['repairs'], row['kept']) == (750000, 75000, 40000, 635000)

@@ -291,3 +291,23 @@ def test_calendar_months_with_waived_partial_first_month(client):
         assert row['salary'] == 30000 and row['already_paid'] == 30000 and row['outstanding'] == 0
     r = client.get(f"/admin/payroll/statement/{emp['id']}")
     assert r.status_code == 200 and r.data.startswith(b'%PDF')
+
+
+def test_commission_is_ten_percent_inside_and_repeats_each_renewal_year(client):
+    from datetime import datetime
+    from app import Tenant, Employee
+    with flask_app.app_context():
+        mgr = create_admin('comm_mgr', role='MANAGER')
+        emp = Employee(full_name='Comm Manager', user_id=mgr.id, monthly_salary=0, is_active=True)
+        stay = Tenant(name='Stays', unit_number='A1', monthly_rent=750000, status='active', serviced_by_id=mgr.id, created_at=datetime(2026, 12, 20))
+        gone = Tenant(name='Left', unit_number='A2', monthly_rent=750000, status='vacated', serviced_by_id=mgr.id, created_at=datetime(2026, 12, 21))
+        db.session.add_all([emp, stay, gone])
+        db.session.commit()
+        first = app_module.compute_employee_payroll(emp, 2026, 12)
+        assert first['commission_total'] == 150000                      # 10% of 750,000, twice
+        assert first['commission_lines'][0]['base_rent'] == 675000
+        assert app_module.compute_employee_payroll(emp, 2027, 6)['commission_total'] == 0
+        renewal = app_module.compute_employee_payroll(emp, 2027, 12)
+        assert renewal['commission_total'] == 75000                     # only the tenant who stayed
+        assert renewal['commission_lines'][0]['is_renewal'] is True and renewal['commission_lines'][0]['lease_year'] == 2
+        assert app_module.compute_employee_payroll(emp, 2025, 12)['commission_total'] == 0
