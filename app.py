@@ -2273,7 +2273,7 @@ def public_pwa_manifest():
 @app.route('/sw.js')
 def service_worker():
     sw_code = """
-const CACHE_NAME = 'brightwave-portal-v7';
+const CACHE_NAME = 'brightwave-portal-v8';
 const PRECACHE_ASSETS = [
     '/admin/login',
     '/assets/images/brightwave-logo.png',
@@ -2302,6 +2302,10 @@ self.addEventListener('activate', event => {
 self.addEventListener('fetch', event => {
     if (event.request.method !== 'GET') return;
     const url = event.request.url;
+    // Leave other sites' files (Tailwind, Google Fonts, icon and chart CDNs) to the
+    // browser. Fetching them from here is subject to this worker's connect-src,
+    // which blocked them and left pages unstyled.
+    if (!url.startsWith(self.location.origin + '/')) return;
     if (url.includes('/admin/')) return;
     if (url.includes('/sw.js')) return;
 
