@@ -843,3 +843,56 @@ def test_security_headers_and_plan_notes(client):
     saved = client.put(f'/admin/api/returns/{pid}', json={'values': {'notes': 'Rate is an estimate ' + 'x' * 5000}},
                        headers=admin_headers(client)).get_json()
     assert saved['data']['values']['notes'].startswith('Rate is an estimate') and len(saved['data']['values']['notes']) == 2000
+
+
+# ---------- Styling regressions (Dec 2026: pages lost their styling for returning visitors) ----------
+
+def test_accountant_can_read_property_list(client):
+    create_admin('acc_props', role='ACCOUNTANT')
+    assert login(client, 'acc_props').status_code == 200
+    resp = client.get('/admin/api/properties')
+    assert resp.status_code == 200
+    assert isinstance(resp.get_json(), list)
+
+
+def test_service_worker_leaves_other_sites_alone(client):
+    """The worker must skip cross-origin requests before it calls respondWith.
+
+    A fetch made inside the worker is checked against connect-src, not script-src
+    or style-src, so re-fetching Tailwind or Google Fonts there gets them blocked.
+    """
+    sw = client.get('/sw.js').get_data(as_text=True)
+    guard = "if (!url.startsWith(self.location.origin + '/')) return;"
+    assert guard in sw
+    assert sw.index(guard) < sw.index('event.respondWith')
+
+
+def _external_hosts(markup, pattern):
+    import re
+    return {m.group(1) for m in re.finditer(pattern, markup)}
+
+
+def test_security_policy_allows_every_external_script_and_stylesheet(client):
+    """Every CDN a page loads from must be listed in the Content-Security-Policy."""
+    import glob
+    import re
+    root = os.path.join(os.path.dirname(__file__), '..')
+    markup = ''
+    for path in glob.glob(os.path.join(root, '*.html')) + [os.path.join(root, 'app.py')]:
+        with open(path, encoding='utf-8') as fh:
+            markup += fh.read()
+
+    policy = {}
+    for part in app_module.CONTENT_SECURITY_POLICY.split(';'):
+        words = part.split()
+        policy[words[0]] = set(words[1:])
+
+    scripts = _external_hosts(markup, r'<script[^>]*\ssrc="(https://[^/"]+)')
+    styles = set()
+    for tag in re.findall(r'<link[^>]*>', markup):
+        if 'stylesheet' in tag:
+            styles |= _external_hosts(tag, r'href="(https://[^/"]+)')
+
+    assert scripts, 'expected to find external scripts to check'
+    assert scripts <= policy['script-src'], scripts - policy['script-src']
+    assert styles <= policy['style-src'], styles - policy['style-src']

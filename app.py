@@ -3503,8 +3503,8 @@ def admin_properties():
     if request.method == 'GET':
         try:
             admin = get_current_admin()
-            if not admin or not admin_has_any_role(admin, 'CEO', 'MANAGER', 'REALTOR', 'PA'):
-                return jsonify({"success": False, "message": "Access restricted to CEO, Manager, Realtor, or PA"}), 403
+            if not admin or not admin_has_any_role(admin, 'CEO', 'MANAGER', 'ACCOUNTANT', 'REALTOR', 'PA'):
+                return jsonify({"success": False, "message": "Access restricted to CEO, Manager, Accountant, Realtor, or PA"}), 403
             properties = Property.query.order_by(Property.created_at.desc()).all()
             return jsonify([{
                 'id': prop.id,
